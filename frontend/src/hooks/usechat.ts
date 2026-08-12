@@ -111,6 +111,9 @@ export function useChat(
         setSwarmFlow(lastTraced ? flowFromTrace(lastTraced.trace!) : null);
       } catch (err) {
         console.error("failed to load messages", err);
+        // Don't leave a stale flow diagram (from whatever conversation was viewed previously)
+        // on screen when this conversation's history failed to load.
+        setSwarmFlow(null);
       }
     })();
     return () => {

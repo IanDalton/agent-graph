@@ -239,9 +239,17 @@ export const ChatBubble = React.memo(function ChatBubble({
    *  e.g. swarm wraps each sub-agent's contiguous run in a coloured bubble. */
   renderSteps?: (steps: Step[]) => React.ReactNode;
 }) {
+  const { showDebug } = useApp();
   const isUser = message.role === "user";
   const steps = message.steps ?? [];
-  const empty = !message.content && steps.length === 0;
+  // In reading mode, filtered-out steps (thinking / generic tool chips) don't count as visible
+  // output — otherwise a live turn spending its whole time in hidden tool calls would show nothing
+  // at all until the first text delta, looking frozen. When showDebug is true this is exactly
+  // `steps.length`, so the debug-on rendering is unchanged.
+  const visibleStepCount = showDebug
+    ? steps.length
+    : steps.filter((s) => !isInternalStep(s)).length;
+  const empty = !message.content && visibleStepCount === 0;
   // A finished assistant turn is "complete" once it has produced *something* — normally answer
   // content, but also a thinking-only turn (steps but no text): the backend's empty-answer fallback
   // (see main.stream_run) keeps that case rare, but the guard ensures such a turn still renders as

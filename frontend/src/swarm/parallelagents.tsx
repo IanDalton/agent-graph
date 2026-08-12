@@ -48,28 +48,35 @@ function coalesce(steps: Step[]): Step[] {
   return out;
 }
 
-function laneSteps(lane: AgentLane) {
-  return coalesce(lane.steps).map((s) => <SwarmStepItem key={s.id} step={s} />);
+function laneSteps(lane: AgentLane, forceVisible?: boolean) {
+  return coalesce(lane.steps).map((s) => (
+    <SwarmStepItem key={s.id} step={s} forceVisible={forceVisible} />
+  ));
 }
 
 /** Renders one parallel phase (the concurrent sub-agents between two orchestrator steps) in a
  *  SHARED space instead of a wall of interleaved bubbles: a single bubble for one agent, columns
  *  for a few, and a tabbed switcher for many. Per-agent running state comes from the turn's
  *  `agents` map; each lane keeps its own colour (shared with the flow diagram). This is the
- *  debug-on rendering — pixel-identical to before the reading-mode toggle existed. */
+ *  debug-on rendering — pixel-identical to before the reading-mode toggle existed; `forceVisible`
+ *  (unset here in the normal debug-on call) is threaded through only when `CollapsedPhase` renders
+ *  this as its explicitly-expanded view, so the full lane detail shows regardless of the global
+ *  toggle. */
 function FullLanes({
   lanes,
   isRunning,
+  forceVisible,
 }: {
   lanes: AgentLane[];
   isRunning: (id: string) => boolean;
+  forceVisible?: boolean;
 }) {
   // One agent → a plain bubble, no extra chrome.
   if (lanes.length === 1) {
     const lane = lanes[0];
     return (
       <AgentBubble agent={lane.agent} running={isRunning(lane.agent.instanceId)}>
-        {laneSteps(lane)}
+        {laneSteps(lane, forceVisible)}
       </AgentBubble>
     );
   }
@@ -85,7 +92,7 @@ function FullLanes({
             running={isRunning(lane.agent.instanceId)}
             className="min-w-0"
           >
-            {laneSteps(lane)}
+            {laneSteps(lane, forceVisible)}
           </AgentBubble>
         ))}
       </div>
@@ -94,7 +101,7 @@ function FullLanes({
 
   // Many agents → a tabbed switcher: chips with status + tool count, one trace shown at a time.
   return (
-    <TabbedLanes lanes={lanes} isRunning={isRunning} />
+    <TabbedLanes lanes={lanes} isRunning={isRunning} forceVisible={forceVisible} />
   );
 }
 
@@ -186,7 +193,9 @@ function CollapsedPhase({
         <span>{lanes.length} {lanes.length === 1 ? "agent" : "agents"}</span>
       </button>
       {expanded ? (
-        <FullLanes lanes={lanes} isRunning={isRunning} />
+        // Explicitly expanded: show the full lanes as if debug were on, so the "N tools" badge's
+        // steps are actually revealed instead of staying filtered by the (still-off) global toggle.
+        <FullLanes lanes={lanes} isRunning={isRunning} forceVisible />
       ) : (
         <div className="space-y-1.5 pl-1">
           {lanes.map((lane) => (
@@ -222,9 +231,11 @@ export function ParallelAgents({
 function TabbedLanes({
   lanes,
   isRunning,
+  forceVisible,
 }: {
   lanes: AgentLane[];
   isRunning: (id: string) => boolean;
+  forceVisible?: boolean;
 }) {
   // Controlled so each chip knows whether it's the active one and can highlight itself.
   const [active, setActive] = useState(lanes[0].agent.instanceId);
@@ -256,7 +267,7 @@ function TabbedLanes({
                 color.bg
               )}
             >
-              {laneSteps(lane)}
+              {laneSteps(lane, forceVisible)}
             </div>
           </TabsContent>
         );

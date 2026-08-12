@@ -11,9 +11,14 @@ import { DeepResearchPanel } from "./deepresearchpanel";
 import { RosterChip } from "./rosterchip";
 
 /** Routes a Step to the correct swarm-aware renderer. The generic step renderers
- *  (ThinkingBlock/DocumentCard/SkillChip) are shared with the regular chat's ChatBubble. */
-export function SwarmStepItem({ step }: { step: Step }) {
-  const { showDebug } = useApp();
+ *  (ThinkingBlock/DocumentCard/SkillChip) are shared with the regular chat's ChatBubble.
+ *
+ *  `forceVisible` overrides the reading-mode filtering to render as if `showDebug` were true —
+ *  used by an explicitly-expanded collapsed phase (see ParallelAgents' `CollapsedPhase`), so
+ *  expanding a phase actually reveals the tool calls its "N tools" badge counted. */
+export function SwarmStepItem({ step, forceVisible }: { step: Step; forceVisible?: boolean }) {
+  const { showDebug: showDebugCtx } = useApp();
+  const showDebug = forceVisible ? true : showDebugCtx;
   // Reading mode: dispatch tools collapse to a summary pill; thinking + generic tool chips are
   // hidden entirely (roster tools and everything else below falls through unchanged).
   if (!showDebug) {
