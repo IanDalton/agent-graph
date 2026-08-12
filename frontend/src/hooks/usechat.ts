@@ -110,6 +110,11 @@ export function useChat(
           .find((m) => m.role === "assistant" && m.trace && m.trace.length > 0);
         setSwarmFlow(lastTraced ? flowFromTrace(lastTraced.trace!) : null);
       } catch (err) {
+        // Mirror the success path's guard: a stale rejection from a conversation we've since
+        // navigated away from (cancelled) or that already started a live turn (turnStartedRef)
+        // must not stomp whatever's now on screen — e.g. wiping conversation B's just-loaded flow,
+        // or a live turn's in-progress flow, with this dead conversation A's null.
+        if (cancelled || turnStartedRef.current) return;
         console.error("failed to load messages", err);
         // Don't leave a stale flow diagram (from whatever conversation was viewed previously)
         // on screen when this conversation's history failed to load.
