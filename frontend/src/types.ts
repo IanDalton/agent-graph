@@ -94,6 +94,13 @@ export interface StoredMessage {
   created_at?: string;
   /** Files uploaded with this message (user turns), as persisted (no `data`, has `document_id`). */
   attachments?: Attachment[];
+  /** The turn's persisted stream trace (assistant rows only) — present when the backend captured
+   *  it (see backend TurnTrace); legacy rows have neither key. */
+  turn_id?: string;
+  /** The turn's raw stream frames, replayed through foldevents' `applyEvent` on load so a
+   *  reloaded conversation renders identically to the live stream (thinking, tool chips, swarm
+   *  lanes, document cards) instead of a plain text bubble. */
+  trace?: StreamEvent[];
 }
 
 export interface ToolEvent {

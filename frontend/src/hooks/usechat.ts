@@ -2,68 +2,9 @@ import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
 import { api } from "@/api/client";
 import { streamChat } from "@/api/stream";
+import { applyEvent, flowFromTrace, newId, reduceFlow, replayTrace } from "@/hooks/foldevents";
 import { useApp } from "@/state/appcontext";
-import type { AgentRef, Attachment, ChatMessage, StreamEvent, SwarmFlowState } from "@/types";
-
-const newId = () =>
-  typeof crypto !== "undefined" && "randomUUID" in crypto
-    ? crypto.randomUUID()
-    : Math.random().toString(36).slice(2);
-
-/** Resolve the producing agent of a tagged stream frame (undefined = the orchestrator). */
-function tagOf(ev: {
-  agent_id?: string;
-  name?: string;
-  instance_id?: string;
-}): AgentRef | undefined {
-  return ev.agent_id
-    ? { agentId: ev.agent_id, name: ev.name ?? "", instanceId: ev.instance_id ?? "" }
-    : undefined;
-}
-
-/** Two steps belong to the same producer when their agent instance matches (both undefined =
- *  orchestrator). Used to coalesce streamed thinking/text without merging concurrent agents. */
-const sameInstance = (a?: AgentRef, b?: AgentRef) => a?.instanceId === b?.instanceId;
-
-/** Fold a stream frame into the live swarm flow snapshot (orchestrator→agents diagram). Returns
- *  the same reference when nothing relevant changed, so non-swarm turns stay null. */
-function reduceFlow(prev: SwarmFlowState | null, ev: StreamEvent): SwarmFlowState | null {
-  switch (ev.type) {
-    case "agent_start": {
-      const agents = { ...(prev?.agents ?? {}) };
-      agents[ev.instance_id] = {
-        agentId: ev.agent_id,
-        name: ev.name,
-        instanceId: ev.instance_id,
-        status: "running",
-        toolCount: agents[ev.instance_id]?.toolCount ?? 0,
-      };
-      return { active: true, agents };
-    }
-    case "tool_call": {
-      if (!ev.instance_id || !prev) return prev;
-      const node = prev.agents[ev.instance_id];
-      if (!node) return prev;
-      return {
-        ...prev,
-        agents: { ...prev.agents, [ev.instance_id]: { ...node, toolCount: node.toolCount + 1 } },
-      };
-    }
-    case "agent_end": {
-      const node = prev?.agents[ev.instance_id];
-      if (!prev || !node) return prev;
-      return {
-        ...prev,
-        agents: { ...prev.agents, [ev.instance_id]: { ...node, status: "done" } },
-      };
-    }
-    case "final":
-    case "error":
-      return prev ? { ...prev, active: false } : prev;
-    default:
-      return prev;
-  }
-}
+import type { Attachment, ChatMessage, StreamEvent, SwarmFlowState } from "@/types";
 
 type Action =
   | { kind: "load"; messages: ChatMessage[] }
@@ -71,25 +12,6 @@ type Action =
   | { kind: "regenerate"; assistantId: string }
   | { kind: "stopped" }
   | { kind: "event"; event: StreamEvent };
-
-/** Coalesce a streamed delta into the message's trailing step when it has the same kind AND
- *  producer (so concurrent swarm agents' runs stay in separate blocks); otherwise open a new
- *  step. Renders the chronological `thinking → tool → thinking` interleave faithfully. */
-function appendDelta(
-  m: ChatMessage,
-  kind: "thinking" | "text" | "agent_text",
-  delta: string,
-  agent: AgentRef | undefined
-): ChatMessage {
-  const steps = m.steps ?? [];
-  const last = steps[steps.length - 1];
-  if (last && last.kind === kind && sameInstance(last.agent, agent)) {
-    const next = steps.slice();
-    next[next.length - 1] = { ...last, text: last.text + delta };
-    return { ...m, steps: next };
-  }
-  return { ...m, steps: [...steps, { id: newId(), kind, text: delta, agent }] };
-}
 
 /** Apply an update to the in-flight (last) assistant message. */
 function patchLast(
@@ -128,129 +50,8 @@ function reducer(state: ChatMessage[], action: Action): ChatMessage[] {
     case "stopped":
       // Manual interrupt: clear the typing indicator on the in-flight turn (idempotent).
       return patchLast(state, (m) => (m.streaming ? { ...m, streaming: false } : m));
-    case "event": {
-      const ev = action.event;
-      switch (ev.type) {
-        case "thinking":
-          return patchLast(state, (m) => appendDelta(m, "thinking", ev.delta, tagOf(ev)));
-        case "text": {
-          // Orchestrator text (untagged) is the agent's own answer — interleaved into the chain as
-          // a `text` step (coalesced like thinking, so `text → tool → text` renders chronologically)
-          // AND mirrored into `content` (the canonical answer string for Copy/regenerate/reload).
-          // A sub-agent's text (tagged) is its report — an `agent_text` step inside that agent's
-          // bubble, never the final answer.
-          const agent = tagOf(ev);
-          if (!agent) {
-            return patchLast(state, (m) => ({
-              ...appendDelta(m, "text", ev.delta, agent),
-              content: m.content + ev.delta,
-            }));
-          }
-          return patchLast(state, (m) => appendDelta(m, "agent_text", ev.delta, agent));
-        }
-        case "tool_call":
-          return patchLast(state, (m) => ({
-            ...m,
-            steps: [
-              ...(m.steps ?? []),
-              {
-                id: ev.tool_call_id ?? newId(),
-                kind: "tool",
-                agent: tagOf(ev),
-                tool: {
-                  toolName: ev.tool_name,
-                  toolCallId: ev.tool_call_id,
-                  args: ev.args,
-                  done: false,
-                },
-              },
-            ],
-          }));
-        case "tool_result":
-          // tool_call_ids are instance-namespaced by the backend, so this match stays correct
-          // across concurrent same-spec dispatches.
-          return patchLast(state, (m) => ({
-            ...m,
-            steps: (m.steps ?? []).map((s) =>
-              s.kind === "tool" && s.tool.toolCallId === ev.tool_call_id && !s.tool.done
-                ? { ...s, tool: { ...s.tool, result: ev.content, done: true } }
-                : s
-            ),
-          }));
-        case "agent_start":
-          return patchLast(state, (m) => ({
-            ...m,
-            agents: {
-              ...(m.agents ?? {}),
-              [ev.instance_id]: { name: ev.name, running: true },
-            },
-          }));
-        case "agent_end":
-          return patchLast(state, (m) => {
-            const agents = m.agents ?? {};
-            const prev = agents[ev.instance_id];
-            return {
-              ...m,
-              agents: {
-                ...agents,
-                [ev.instance_id]: { name: prev?.name ?? ev.name, running: false },
-              },
-            };
-          });
-        case "document":
-          // An artifact card in the chain — a big tap target that opens the document
-          // in the side panel (the auto-focus side effect lives in runStream, not here).
-          return patchLast(state, (m) => ({
-            ...m,
-            steps: [
-              ...(m.steps ?? []),
-              {
-                id: newId(),
-                kind: "document",
-                documentId: ev.document_id,
-                title: ev.title,
-                mimeType: ev.mime_type,
-                action: ev.action,
-              },
-            ],
-          }));
-        case "skill":
-          // A "using/saved skill X" chip in the chain (parallel to the document card). Tagged with
-          // the producing agent so it lands in the right bubble in swarm mode.
-          return patchLast(state, (m) => ({
-            ...m,
-            steps: [
-              ...(m.steps ?? []),
-              {
-                id: newId(),
-                kind: "skill",
-                skillName: ev.skill_name,
-                action: ev.action,
-                agent: tagOf(ev),
-              },
-            ],
-          }));
-        case "final":
-          // The streamed `text` deltas already built both `content` and the inline `text` step(s)
-          // faithfully, so don't rewrite the steps here (ev.text is the WHOLE answer — overwriting
-          // a single step with it would duplicate any pre-tool text fragment). Just finalize content
-          // (falling back to ev.text for the no-stream case, where there are no text steps and the
-          // bottom bubble renders it).
-          return patchLast(state, (m) => ({
-            ...m,
-            content: ev.text || m.content,
-            streaming: false,
-          }));
-        case "error":
-          return patchLast(state, (m) => ({
-            ...m,
-            streaming: false,
-            error: ev.message,
-          }));
-        default:
-          return state;
-      }
-    }
+    case "event":
+      return patchLast(state, (m) => applyEvent(m, action.event));
     default:
       return state;
   }
@@ -290,13 +91,24 @@ export function useChat(
         if (cancelled || turnStartedRef.current) return;
         dispatch({
           kind: "load",
-          messages: stored.map((m) => ({
-            id: newId(),
-            role: m.role,
-            content: m.content,
-            attachments: m.attachments,
-          })),
+          messages: stored.map((m) =>
+            m.role === "assistant" && m.trace && m.trace.length > 0
+              ? { ...replayTrace(m.content, m.trace), attachments: m.attachments }
+              : {
+                  id: newId(),
+                  role: m.role,
+                  content: m.content,
+                  attachments: m.attachments,
+                }
+          ),
         });
+        // Rebuild the swarm flow diagram (ContextPane) from the last traced assistant turn, so
+        // reopening a swarm conversation shows its fan-out instead of a stale flow from whatever
+        // conversation was viewed previously. Non-swarm traces fold to null (no agent_start).
+        const lastTraced = [...stored]
+          .reverse()
+          .find((m) => m.role === "assistant" && m.trace && m.trace.length > 0);
+        setSwarmFlow(lastTraced ? flowFromTrace(lastTraced.trace!) : null);
       } catch (err) {
         console.error("failed to load messages", err);
       }
@@ -304,7 +116,7 @@ export function useChat(
     return () => {
       cancelled = true;
     };
-  }, [conversationId, userId]);
+  }, [conversationId, userId, setSwarmFlow]);
 
   // Shared streaming core for both fresh sends and regenerations. Dispatches each
   // event into the reducer; a user-initiated abort is swallowed (no error frame).
