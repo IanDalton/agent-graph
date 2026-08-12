@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Loader2, Send, Square } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -154,6 +154,11 @@ export function CopilotPanel({ onError }: { onError: (msg: string) => void }) {
     patchLast((m) => (m.streaming ? { ...m, streaming: false } : m));
     setSending(false);
   }, [patchLast]);
+
+  // The dialog can close mid-stream (rosterchart.tsx unmounts this panel outright when it does)
+  // — without this, the fetch/SSE loop and the local llama.cpp generation it's driving would keep
+  // running for a turn nobody is listening to, and reopening + sending again would race two turns.
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     // The composer lives inside the roster Dialog, which closes on Escape — stop it from
