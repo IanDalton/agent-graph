@@ -67,6 +67,29 @@ export async function streamChat(
   await readSseStream<StreamEvent>(res, onEvent);
 }
 
+/** Stream one stateless roster-copilot turn (POST /api/copilot/stream). Unlike {@link streamChat}
+ *  the copilot has no server-side conversation — the caller resends the full message history
+ *  every turn — and the response carries no `final`/`document` bookkeeping beyond the shared
+ *  `StreamEvent` vocabulary, so it's folded through the same `applyEvent` reducer. */
+export async function streamCopilot(
+  body: {
+    user_id: string;
+    messages: { role: string; content: string }[];
+    model?: string;
+    effort?: string;
+  },
+  onEvent: (event: StreamEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch("/api/copilot/stream", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  await readSseStream<StreamEvent>(res, onEvent);
+}
+
 /** Stream a GGUF download from HuggingFace, firing `onEvent` for each progress/done/error frame.
  *  Aborting via `signal` cancels the request; the backend leaves a `.part` file so it can resume. */
 export async function streamDownload(

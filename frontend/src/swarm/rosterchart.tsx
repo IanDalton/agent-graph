@@ -12,12 +12,14 @@ import ReactFlow, {
   type NodeMouseHandler,
 } from "reactflow";
 import "reactflow/dist/style.css";
-import { Check, Loader2, Network, Plus, Trash2, X } from "lucide-react";
+import { Bot, Check, Loader2, Network, Plus, Settings2, Trash2, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
+import { cn } from "@/lib/utils";
 import { useApp } from "@/state/appcontext";
 import { colorForAgent } from "@/swarm/agentcolors";
+import { CopilotPanel } from "@/swarm/copilotpanel";
 import {
   ORCHESTRATOR_NODE_ID,
   aggregateSwarmFlow,
@@ -26,6 +28,10 @@ import {
 } from "@/swarm/rosterlayout";
 import { AgentConfigForm, NewAgentForm } from "@/panes/agentconfigform";
 import type { AgentSpec } from "@/types";
+
+/** Which content the right-hand panel shows: the existing node-config sheet, or the copilot
+ *  chat. A segmented control in the header switches between them. */
+type RightView = "config" | "copilot";
 
 const ORCHESTRATOR_COLOR = "hsl(215 16% 60%)";
 
@@ -100,6 +106,11 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showNewAgent, setShowNewAgent] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Which content the right panel shows. Both panels stay mounted the whole time the dialog is
+  // open (toggled with `hidden`, not conditional rendering) so the copilot's chat state survives
+  // switching to Config and back — closing the dialog unmounts the whole tree (`open` false ⇒
+  // `Dialog` returns null), which is the only place that state should reset.
+  const [rightView, setRightView] = useState<RightView>("config");
 
   useEffect(() => {
     if (open) refreshAgents();
@@ -226,6 +237,7 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
     if (node.id === ORCHESTRATOR_NODE_ID) return;
     setShowNewAgent(false);
     setSelectedId(node.id);
+    setRightView("config");
   }, []);
 
   const onNodeDragStart: NodeDragHandler = useCallback((_e, node) => {
@@ -274,13 +286,46 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
       <div className="flex items-center gap-1.5 border-b border-border px-4 py-2 pr-12 text-sm font-medium">
         <Network className="size-4 text-muted-foreground" />
         Agent org chart
+        <div className="ml-auto flex items-center gap-1 rounded-lg border border-border bg-muted/30 p-0.5">
+          <button
+            type="button"
+            onClick={() => setRightView("config")}
+            title="Config"
+            aria-pressed={rightView === "config"}
+            className={cn(
+              "flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors",
+              rightView === "config"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <Settings2 className="size-3.5" />
+            Config
+          </button>
+          <button
+            type="button"
+            onClick={() => setRightView("copilot")}
+            title="Copilot"
+            aria-pressed={rightView === "copilot"}
+            className={cn(
+              "flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors",
+              rightView === "copilot"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <Bot className="size-3.5" />
+            Copilot
+          </button>
+        </div>
         <Button
           variant="outline"
           size="sm"
-          className="ml-auto h-7 gap-1 text-xs"
+          className="h-7 gap-1 text-xs"
           onClick={() => {
             setSelectedId(null);
             setShowNewAgent(true);
+            setRightView("config");
           }}
         >
           <Plus className="size-3.5" />
@@ -322,7 +367,12 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
             <Controls />
           </ReactFlow>
         </div>
-        <div className="w-[320px] shrink-0 overflow-y-auto border-l border-border p-3">
+        <div
+          className={cn(
+            "w-[320px] shrink-0 overflow-y-auto border-l border-border p-3",
+            rightView !== "config" && "hidden"
+          )}
+        >
           {showNewAgent ? (
             <NewAgentForm
               defaultOpen
@@ -351,6 +401,16 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
               edge and press Delete to revoke it, or add a new agent above.
             </p>
           )}
+        </div>
+        {/* Kept mounted (hidden via CSS, not unmounted) whenever Config is showing, so the
+            copilot's chat state survives toggling — see the `rightView` state comment above. */}
+        <div
+          className={cn(
+            "flex w-[320px] shrink-0 flex-col border-l border-border",
+            rightView !== "copilot" && "hidden"
+          )}
+        >
+          <CopilotPanel onError={setError} />
         </div>
       </div>
     </Dialog>
