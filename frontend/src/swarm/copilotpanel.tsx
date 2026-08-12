@@ -9,23 +9,13 @@ import { applyEvent, newId } from "@/hooks/foldevents";
 import { ThinkingBlock } from "@/components/chatbubble";
 import { Markdown } from "@/components/markdown";
 import { useApp } from "@/state/appcontext";
+import { CopilotActionCard } from "@/swarm/copilotactioncard";
 import type { ChatMessage, Step } from "@/types";
-
-/** Placeholder for a `propose_*` tool step: a bordered chip naming the proposed action.
- *  Task 4 swaps this seam for the real actionable card (diff preview + Apply/Reject). */
-function renderProposal(step: Extract<Step, { kind: "tool" }>) {
-  return (
-    <div className="rounded-xl border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
-      Proposal:{" "}
-      <span className="font-mono font-medium text-foreground">{step.tool.toolName}</span>
-    </div>
-  );
-}
 
 /** Renders one node of the copilot's chronological chain: reasoning collapses into
  *  `ThinkingBlock`, answer text renders as markdown, `propose_*` tool steps route through
- *  {@link renderProposal}, and every other tool step (internal plumbing) renders nothing. */
-function CopilotStepItem({ step }: { step: Step }) {
+ *  {@link CopilotActionCard}, and every other tool step (internal plumbing) renders nothing. */
+function CopilotStepItem({ step, onError }: { step: Step; onError: (m: string) => void }) {
   if (step.kind === "thinking") {
     return step.text.trim() ? <ThinkingBlock text={step.text} /> : null;
   }
@@ -37,14 +27,16 @@ function CopilotStepItem({ step }: { step: Step }) {
     ) : null;
   }
   if (step.kind === "tool") {
-    return (step.tool.toolName ?? "").startsWith("propose_") ? renderProposal(step) : null;
+    return (step.tool.toolName ?? "").startsWith("propose_") ? (
+      <CopilotActionCard step={step} onError={onError} />
+    ) : null;
   }
   return null;
 }
 
 /** One chat turn. Mirrors ChatBubble's shape but stays local to the copilot panel — no
  *  regenerate/copy actions, no swarm agent lanes, since a copilot turn never delegates. */
-function CopilotBubble({ message }: { message: ChatMessage }) {
+function CopilotBubble({ message, onError }: { message: ChatMessage; onError: (m: string) => void }) {
   const isUser = message.role === "user";
   const steps = message.steps ?? [];
   // On a live turn the answer is interleaved into the chain as `text` step(s); suppress the
@@ -58,7 +50,7 @@ function CopilotBubble({ message }: { message: ChatMessage }) {
         {!isUser && steps.length > 0 && (
           <div className="space-y-1.5">
             {steps.map((s) => (
-              <CopilotStepItem key={s.id} step={s} />
+              <CopilotStepItem key={s.id} step={s} onError={onError} />
             ))}
           </div>
         )}
@@ -179,7 +171,7 @@ export function CopilotPanel({ onError }: { onError: (msg: string) => void }) {
             propose changes here before anything is applied.
           </p>
         ) : (
-          messages.map((m) => <CopilotBubble key={m.id} message={m} />)
+          messages.map((m) => <CopilotBubble key={m.id} message={m} onError={onError} />)
         )}
       </div>
       <div className="border-t border-border p-2">

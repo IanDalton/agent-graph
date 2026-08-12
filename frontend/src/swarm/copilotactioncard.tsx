@@ -1,0 +1,467 @@
+import { useMemo, useState } from "react";
+import { Check, ChevronDown, ChevronUp, Loader2, Pencil, TriangleAlert, UserPlus, X } from "lucide-react";
+
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
+import { useApp } from "@/state/appcontext";
+import type { AgentSpec, Step } from "@/types";
+
+type ToolStep = Extract<Step, { kind: "tool" }>;
+
+const INSTRUCTIONS_PREVIEW_LEN = 240;
+
+// --- Parsing --------------------------------------------------------------------------------
+// Proposal payloads come from backend/skills/copilot_capability.py's validate_* return dicts
+// (see step.tool.result once step.tool.done). While the tool call is still streaming, only
+// step.tool.args is available — the raw call arguments, in whichever shape the model produced
+// them (some models add an extra `{ args: {...} }` wrapping level, same as parseswarm.ts's
+// unwrapArgs). Both shapes are normalized into the same Proposal union below so rendering never
+// has to care which source it came from.
+
+interface CreateProposal {
+  kind: "create";
+  name: string;
+  role: string;
+  instructions: string;
+  tools: string[];
+  skills: string[];
+  recipients: string[];
+  change_description: string;
+}
+
+interface UpdateProposal {
+  kind: "update";
+  /** "" while streaming (only resolved server-side once the tool call completes). */
+  agent_id: string;
+  name: string;
+  changes: Partial<Omit<AgentSpec, "agent_id" | "name">>;
+  change_description: string;
+}
+
+interface DeleteProposal {
+  kind: "delete";
+  /** "" while streaming (only resolved server-side once the tool call completes). */
+  agent_id: string;
+  name: string;
+  referenced_by: string[];
+  change_description: string;
+}
+
+type Proposal = CreateProposal | UpdateProposal | DeleteProposal;
+
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function strArr(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+}
+
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v != null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+}
+
+/** Unwrap a tool call's argument/result dict, same defensive shape as parseswarm.ts's
+ *  `unwrapArgs`: try the value as-is, then fall back to its nested `args` key. */
+function unwrap(raw: unknown): Record<string, unknown> | null {
+  const direct = asRecord(raw);
+  if (!direct) return null;
+  const nested = asRecord(direct.args);
+  return nested ?? direct;
+}
+
+function kindFromToolName(toolName: string | null): Proposal["kind"] | null {
+  if (toolName === "propose_create_agent") return "create";
+  if (toolName === "propose_update_agent") return "update";
+  if (toolName === "propose_delete_agent") return "delete";
+  return null;
+}
+
+/** Parse the current step into a normalized Proposal, preferring the settled `result` (once the
+ *  tool call is done) and falling back to the in-flight `args` while it's still streaming. */
+export function parseProposal(step: ToolStep): Proposal | null {
+  const kind = kindFromToolName(step.tool.toolName);
+  if (!kind) return null;
+  const source = step.tool.done ? step.tool.result : step.tool.args;
+  const o = unwrap(source) ?? {};
+
+  if (kind === "create") {
+    return {
+      kind,
+      name: str(o.name),
+      role: str(o.role),
+      instructions: str(o.instructions),
+      tools: strArr(o.tools),
+      skills: strArr(o.skills),
+      recipients: strArr(o.recipients),
+      change_description: str(o.change_description),
+    };
+  }
+  if (kind === "update") {
+    const rawChanges = asRecord(o.changes) ?? {};
+    const changes: Partial<Omit<AgentSpec, "agent_id" | "name">> = {};
+    if ("role" in rawChanges) changes.role = str(rawChanges.role);
+    if ("instructions" in rawChanges) changes.instructions = str(rawChanges.instructions);
+    if ("tools" in rawChanges) changes.tools = strArr(rawChanges.tools);
+    if ("skills" in rawChanges) changes.skills = strArr(rawChanges.skills);
+    if ("recipients" in rawChanges) changes.recipients = strArr(rawChanges.recipients);
+    return {
+      kind,
+      agent_id: str(o.agent_id),
+      name: str(o.name),
+      changes,
+      change_description: str(o.change_description),
+    };
+  }
+  return {
+    kind,
+    agent_id: str(o.agent_id),
+    name: str(o.name),
+    referenced_by: strArr(o.referenced_by),
+    change_description: str(o.change_description),
+  };
+}
+
+/** Find the proposal's live target agent in the current roster: by agent_id when known
+ *  (post-completion), else by name (works while still streaming, or if the id changed). */
+function resolveTarget(
+  agents: AgentSpec[],
+  agentId: string,
+  name: string
+): AgentSpec | null {
+  if (agentId) {
+    const byId = agents.find((a) => a.agent_id === agentId);
+    if (byId) return byId;
+  }
+  return agents.find((a) => a.name === name) ?? null;
+}
+
+// --- Presentational bits ----------------------------------------------------------------------
+
+function Chip({ children }: { children: React.ReactNode }) {
+  return (
+    <span className="inline-flex items-center rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px]">
+      {children}
+    </span>
+  );
+}
+
+function ChipRow({ label, items }: { label: string; items: string[] }) {
+  return (
+    <div className="space-y-0.5">
+      <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+        {label}
+      </div>
+      {items.length === 0 ? (
+        <p className="text-[10px] text-muted-foreground/70">None</p>
+      ) : (
+        <div className="flex flex-wrap gap-1">
+          {items.map((item) => (
+            <Chip key={item}>{item}</Chip>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function truncate(text: string, expanded: boolean): { shown: string; truncatable: boolean } {
+  if (expanded || text.length <= INSTRUCTIONS_PREVIEW_LEN) {
+    return { shown: text, truncatable: text.length > INSTRUCTIONS_PREVIEW_LEN };
+  }
+  return { shown: `${text.slice(0, INSTRUCTIONS_PREVIEW_LEN)}…`, truncatable: true };
+}
+
+/** Collapsible instructions block (create card). */
+function InstructionsBlock({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const { shown, truncatable } = truncate(text, expanded);
+  return (
+    <div className="space-y-0.5">
+      <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+        Instructions
+      </div>
+      <p className="whitespace-pre-wrap rounded-md bg-white/5 px-2 py-1 text-[11px] text-foreground">
+        {shown || "(empty)"}
+      </p>
+      {truncatable && (
+        <button
+          type="button"
+          onClick={() => setExpanded((e) => !e)}
+          className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+        >
+          {expanded ? (
+            <>
+              <ChevronUp className="size-3" /> Show less
+            </>
+          ) : (
+            <>
+              <ChevronDown className="size-3" /> Show more
+            </>
+          )}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** One "- old / + new" diff row for an update proposal's changed field. Long text (instructions)
+ *  truncates with its own expand toggle; other fields (arrays, short strings) render in full. */
+function DiffRow({ label, oldValue, newValue }: { label: string; oldValue: string; newValue: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const isLong = oldValue.length > INSTRUCTIONS_PREVIEW_LEN || newValue.length > INSTRUCTIONS_PREVIEW_LEN;
+  const oldShown = isLong ? truncate(oldValue, expanded).shown : oldValue;
+  const newShown = isLong ? truncate(newValue, expanded).shown : newValue;
+  return (
+    <div className="space-y-0.5">
+      <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+        {label}
+      </div>
+      <p className="whitespace-pre-wrap rounded-md bg-destructive/10 px-2 py-1 text-[11px] text-muted-foreground line-through">
+        {oldShown || "(empty)"}
+      </p>
+      <p className="whitespace-pre-wrap rounded-md bg-emerald-500/10 px-2 py-1 text-[11px] text-emerald-300">
+        {newShown || "(empty)"}
+      </p>
+      {isLong && (
+        <button
+          type="button"
+          onClick={() => setExpanded((e) => !e)}
+          className="flex items-center gap-0.5 text-[10px] text-muted-foreground hover:text-foreground"
+        >
+          {expanded ? (
+            <>
+              <ChevronUp className="size-3" /> Show less
+            </>
+          ) : (
+            <>
+              <ChevronDown className="size-3" /> Show more
+            </>
+          )}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function formatValue(value: unknown): string {
+  if (Array.isArray(value)) return value.length ? value.join(", ") : "(none)";
+  if (typeof value === "string") return value;
+  if (value == null) return "";
+  return JSON.stringify(value);
+}
+
+const FIELD_LABEL: Record<string, string> = {
+  role: "Role",
+  instructions: "Instructions",
+  tools: "Tools",
+  skills: "Skills",
+  recipients: "Can message",
+};
+
+// --- Accents ------------------------------------------------------------------------------
+
+const ACCENT: Record<Proposal["kind"], { border: string; bg: string; icon: typeof UserPlus; verb: string }> = {
+  create: { border: "border-l-blue-500", bg: "bg-blue-500/5", icon: UserPlus, verb: "Create agent" },
+  update: { border: "border-l-amber-500", bg: "bg-amber-500/5", icon: Pencil, verb: "Edit agent" },
+  delete: { border: "border-l-red-500", bg: "bg-red-500/5", icon: X, verb: "Delete agent" },
+};
+
+// --- The card -------------------------------------------------------------------------------
+
+/** Renders a `propose_*` tool step as an actionable card: a diff/preview of the proposed change,
+ *  a "roster changed since proposed" warning when the target has drifted, and an explicit Apply
+ *  button that performs the real create/update/delete (Apply itself IS the confirmation — no
+ *  window.confirm here, unlike rosterchart.tsx's delete button). */
+export function CopilotActionCard({ step, onError }: { step: ToolStep; onError: (m: string) => void }) {
+  const { agents, createAgent, updateAgent, deleteAgent } = useApp();
+  const [applying, setApplying] = useState(false);
+  const [applied, setApplied] = useState(false);
+
+  const proposal = parseProposal(step);
+
+  const targetAgentId = proposal && proposal.kind !== "create" ? proposal.agent_id : "";
+  const targetName = proposal?.name ?? "";
+  const target = useMemo(
+    () => (proposal && proposal.kind !== "create" ? resolveTarget(agents, targetAgentId, targetName) : null),
+    [agents, proposal?.kind, targetAgentId, targetName]
+  );
+
+  // Stale detection: freeze the target's existence (+ updated_at, + create name-collision) at
+  // first render, then compare against the live roster on every render. Apply stays enabled
+  // regardless — this is advisory, not a block.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const baseline = useMemo(() => {
+    if (!proposal) return null;
+    if (proposal.kind === "create") {
+      return { collided: agents.some((a) => a.name === proposal.name) };
+    }
+    const t = resolveTarget(agents, targetAgentId, targetName);
+    return { existed: !!t, updatedAt: t?.updated_at };
+    // Intentionally empty deps: this must capture the state as of the FIRST render only.
+  }, []);
+
+  const stale = useMemo(() => {
+    if (!proposal || !baseline) return false;
+    if (proposal.kind === "create") {
+      return "collided" in baseline && agents.some((a) => a.name === proposal.name) !== baseline.collided;
+    }
+    if (!("existed" in baseline)) return false;
+    const existsNow = !!target;
+    if (existsNow !== baseline.existed) return true;
+    if (existsNow && target?.updated_at !== baseline.updatedAt) return true;
+    return false;
+  }, [proposal, baseline, agents, target]);
+
+  if (!proposal) {
+    return (
+      <div className="rounded-xl border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
+        Proposal: <span className="font-mono font-medium text-foreground">{step.tool.toolName}</span>
+      </div>
+    );
+  }
+
+  const accent = ACCENT[proposal.kind];
+  const Icon = accent.icon;
+  const title = `${accent.verb}: ${proposal.name || "…"}`;
+
+  const apply = async () => {
+    setApplying(true);
+    try {
+      if (proposal.kind === "create") {
+        try {
+          await createAgent({
+            name: proposal.name,
+            role: proposal.role,
+            instructions: proposal.instructions,
+            tools: proposal.tools,
+            skills: proposal.skills,
+            recipients: proposal.recipients,
+          });
+          setApplied(true);
+        } catch {
+          onError(`Could not create agent "${proposal.name}".`);
+        }
+        return;
+      }
+      const agentId = proposal.agent_id || target?.agent_id;
+      if (!agentId) {
+        onError(`Could not find agent "${proposal.name}" — it may already be gone.`);
+        return;
+      }
+      if (proposal.kind === "update") {
+        const ok = await updateAgent(agentId, proposal.changes);
+        if (!ok) {
+          onError(`Could not update agent "${proposal.name}".`);
+          return;
+        }
+        setApplied(true);
+        return;
+      }
+      // delete
+      const ok = await deleteAgent(agentId);
+      if (!ok) {
+        onError(`Could not delete agent "${proposal.name}".`);
+        return;
+      }
+      // Backend does not cascade recipients — clean dangling references client-side, same loop as
+      // rosterchart.tsx's removeAgent (using the LIVE roster, not the possibly-stale
+      // referenced_by list from when this was proposed).
+      for (const other of agents) {
+        if (other.agent_id !== agentId && (other.recipients ?? []).includes(proposal.name)) {
+          const cleanOk = await updateAgent(other.agent_id, {
+            recipients: (other.recipients ?? []).filter((n) => n !== proposal.name),
+          });
+          if (!cleanOk) onError(`Could not clean ${other.name}'s recipients.`);
+        }
+      }
+      setApplied(true);
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  return (
+    <div className={cn("space-y-2 rounded-xl border border-white/10 border-l-2 px-3 py-2", accent.border, accent.bg)}>
+      <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+        <Icon className="size-3.5 shrink-0" />
+        <span className="truncate">{title}</span>
+      </div>
+      {proposal.change_description && (
+        <p className="text-[11px] text-muted-foreground">{proposal.change_description}</p>
+      )}
+
+      {proposal.kind === "create" && (
+        <div className="space-y-1.5">
+          <div className="space-y-0.5">
+            <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+              Role
+            </div>
+            <p className="text-[11px] text-foreground">{proposal.role || "(empty)"}</p>
+          </div>
+          <ChipRow label="Tools" items={proposal.tools} />
+          <ChipRow label="Skills" items={proposal.skills} />
+          <ChipRow label="Can message" items={proposal.recipients} />
+          <InstructionsBlock text={proposal.instructions} />
+        </div>
+      )}
+
+      {proposal.kind === "update" && (
+        <div className="space-y-2">
+          {Object.keys(proposal.changes).length === 0 ? (
+            <p className="text-[11px] text-muted-foreground">No fields changed.</p>
+          ) : (
+            Object.entries(proposal.changes).map(([key, newValue]) => (
+              <DiffRow
+                key={key}
+                label={FIELD_LABEL[key] ?? key}
+                oldValue={formatValue(target?.[key as keyof AgentSpec])}
+                newValue={formatValue(newValue)}
+              />
+            ))
+          )}
+        </div>
+      )}
+
+      {proposal.kind === "delete" && proposal.referenced_by.length > 0 && (
+        <div className="space-y-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-300/90">
+          <div className="flex items-center gap-1 font-medium">
+            <TriangleAlert className="size-3 shrink-0" />
+            Referenced by {proposal.referenced_by.length} agent(s)
+          </div>
+          <div>{proposal.referenced_by.join(", ")}</div>
+          <p className="text-muted-foreground">Their recipients will be cleaned on apply.</p>
+        </div>
+      )}
+
+      {stale && (
+        <div className="flex items-center gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-300/90">
+          <TriangleAlert className="size-3 shrink-0" />
+          Roster changed since this was proposed — review before applying.
+        </div>
+      )}
+
+      <div className="flex justify-end">
+        <Button
+          size="sm"
+          variant={proposal.kind === "delete" ? "destructive" : "default"}
+          className="h-7 gap-1 text-xs"
+          disabled={applying || applied || !step.tool.done}
+          onClick={() => void apply()}
+        >
+          {applied ? (
+            <>
+              <Check className="size-3.5" /> Applied
+            </>
+          ) : applying ? (
+            <>
+              <Loader2 className="size-3.5 animate-spin" /> Applying…
+            </>
+          ) : (
+            "Apply"
+          )}
+        </Button>
+      </div>
+    </div>
+  );
+}
