@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactFlow, {
   Background,
   Controls,
@@ -166,7 +166,30 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
   const [nodes, setNodes, onNodesChange] = useNodesState([] as Node[]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([] as Edge[]);
 
-  useEffect(() => setNodes(derivedNodes), [derivedNodes, setNodes]);
+  // The id of the node currently mid-drag (set in onNodeDragStart, cleared in onNodeDragStop). A
+  // ref, not state: it must be readable synchronously inside the re-seed effect below without
+  // itself triggering a re-render/re-seed on every drag start/stop.
+  const draggingIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    // `activity` (swarmFlow-derived) can churn on ~every SSE frame during a live swarm run, which
+    // recomputes `derivedNodes` and would otherwise re-seed `nodes` mid-drag — snapping the node
+    // being dragged back to its last-committed position, since its live in-progress position lives
+    // only in ReactFlow's own node state until onNodeDragStop commits it to `positions`. While a
+    // drag is in progress, splice the dragged node's CURRENT (live) position back into the freshly
+    // derived list instead of skipping the update outright, so every other node's data (activity
+    // badges, selection ring) still updates live during the drag.
+    const draggingId = draggingIdRef.current;
+    if (!draggingId) {
+      setNodes(derivedNodes);
+      return;
+    }
+    setNodes((current) => {
+      const live = current.find((n) => n.id === draggingId);
+      if (!live) return derivedNodes;
+      return derivedNodes.map((n) => (n.id === draggingId ? { ...n, position: live.position } : n));
+    });
+  }, [derivedNodes, setNodes]);
   useEffect(() => setEdges(derivedEdges), [derivedEdges, setEdges]);
 
   // Grant A->B on drag-connect. Recipients store NAMES.
@@ -205,7 +228,13 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
     setSelectedId(node.id);
   }, []);
 
+  const onNodeDragStart: NodeDragHandler = useCallback((_e, node) => {
+    if (node.id === ORCHESTRATOR_NODE_ID) return;
+    draggingIdRef.current = node.id;
+  }, []);
+
   const onNodeDragStop: NodeDragHandler = useCallback((_e, node) => {
+    draggingIdRef.current = null;
     if (node.id === ORCHESTRATOR_NODE_ID) return;
     setPositions((prev) => new Map(prev).set(node.id, node.position));
   }, []);
@@ -281,6 +310,7 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
             onConnect={onConnect}
             onEdgesDelete={onEdgesDelete}
             onNodeClick={onNodeClick}
+            onNodeDragStart={onNodeDragStart}
             onNodeDragStop={onNodeDragStop}
             nodesConnectable
             elementsSelectable
