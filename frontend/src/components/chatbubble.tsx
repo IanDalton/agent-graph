@@ -17,6 +17,8 @@ import { ToolChip } from "@/components/toolchip";
 import { Markdown } from "@/components/markdown";
 import { useCopyToClipboard } from "@/components/ui/copybutton";
 import { useApp } from "@/state/appcontext";
+import { DISPATCH_TOOLS, isInternalStep } from "@/lib/stepvisibility";
+import { DispatchPill } from "@/swarm/dispatchpill";
 
 /** A collapsible reasoning run — one segment of the agent's thinking between tool calls.
  *  Shared with the swarm step renderer (SwarmStepItem). */
@@ -140,6 +142,15 @@ export function SkillChip({ step }: { step: Extract<Step, { kind: "skill" }> }) 
 
 /** Renders one node of the chronological chain in arrival order. */
 function StepItem({ step }: { step: Step }) {
+  const { showDebug } = useApp();
+  // Reading mode: dispatch-tool steps (rare outside swarm, but kept uniform) collapse to a
+  // summary pill; everything else `isInternalStep` flags (thinking, generic tool chips) is hidden.
+  if (!showDebug) {
+    if (step.kind === "tool" && DISPATCH_TOOLS.has(step.tool.toolName ?? "")) {
+      return <DispatchPill step={step} />;
+    }
+    if (isInternalStep(step)) return null;
+  }
   if (step.kind === "thinking") {
     if (!step.text.trim()) return null;
     return <ThinkingBlock text={step.text} />;

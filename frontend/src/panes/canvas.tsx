@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
+import { Eye, EyeOff } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useApp } from "@/state/appcontext";
 import { useChat } from "@/hooks/usechat";
@@ -111,6 +113,7 @@ function ConversationCanvas({
   onAutoSent?: () => void;
 }) {
   const swarm = conversation.mode === "swarm";
+  const { showDebug, setShowDebug } = useApp();
   const { messages, sending, send, stop, regenerate } = useChat(
     conversation.conversation_id,
     userId,
@@ -137,6 +140,15 @@ function ConversationCanvas({
         <span className="text-sm font-medium">
           {conversation.title ?? (swarm ? "Agent swarm" : "Regular chat")}
         </span>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="ml-auto size-7 text-muted-foreground hover:text-foreground"
+          title={showDebug ? "Hide internal steps" : "Show internal steps"}
+          onClick={() => setShowDebug(!showDebug)}
+        >
+          {showDebug ? <Eye className="size-4" /> : <EyeOff className="size-4" />}
+        </Button>
       </header>
 
       <ScrollArea className="flex-1" viewportRef={viewportRef}>

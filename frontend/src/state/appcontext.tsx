@@ -10,6 +10,7 @@ import {
 
 import { api } from "@/api/client";
 import { streamDownload } from "@/api/stream";
+import { usePersistedState } from "@/hooks/usepersistedstate";
 import { conversationLabel } from "@/panes/sidebar";
 import type {
   ActiveDownload,
@@ -41,6 +42,8 @@ const USER_ID = "default";
 // server default".
 const MODEL_KEY = "agent-graph:model";
 const EFFORT_KEY = "agent-graph:effort";
+// The reading-mode toggle ("show internal steps"): default ON (today's full trace UI).
+const SHOW_DEBUG_KEY = "agentgraph.showDebug";
 
 // The URL reflects the open chat (`/c/<conversation_id>`) so a link reopens that exact chat.
 // We drive it with the History API — no router dependency, since "the open chat" is a single
@@ -94,6 +97,11 @@ interface AppState {
   /** Selected thinking-effort level, or "" to use the backend default. Sent per chat request. */
   effort: string;
   setEffort: (effort: string) => void;
+  /** The reading-mode toggle: true (default) shows every internal step (today's full trace UI);
+   *  false hides thinking/generic tool chips, collapses swarm lanes to summaries, and renders
+   *  dispatch tools as compact pills. Persisted to localStorage. */
+  showDebug: boolean;
+  setShowDebug: (v: boolean) => void;
   selectConversation: (id: string) => void;
   /** Show the mode picker in the canvas (clears active conversation). */
   openNewChatPicker: () => void;
@@ -250,6 +258,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setEffortState(next);
     writeStored(EFFORT_KEY, next);
   }, []);
+
+  const [showDebug, setShowDebug] = usePersistedState(SHOW_DEBUG_KEY, () => {
+    try {
+      const raw = localStorage.getItem(SHOW_DEBUG_KEY);
+      return raw === null ? true : raw === "true";
+    } catch {
+      return true;
+    }
+  });
 
   // Fetch runtime config once so the composer and the config card share one source (and one
   // network call). Best-effort: a failure just leaves config null and the selectors fall back.
@@ -929,6 +946,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setModel,
         effort,
         setEffort,
+        showDebug,
+        setShowDebug,
         selectConversation,
         openNewChatPicker,
         newConversation,
