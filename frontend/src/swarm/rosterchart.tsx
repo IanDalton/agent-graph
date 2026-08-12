@@ -145,29 +145,29 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
 
   // Grant A->B on drag-connect. Recipients store NAMES.
   const onConnect = useCallback(
-    (c: Connection) => {
+    async (c: Connection) => {
       const source = agents.find((a) => a.agent_id === c.source);
       const target = agents.find((a) => a.agent_id === c.target);
       if (!source || !target || source.agent_id === target.agent_id) return;
       const current = source.recipients ?? [];
       if (current.includes(target.name)) return;
-      updateAgent(source.agent_id, { recipients: [...current, target.name] }).catch(() =>
-        setError(`Could not grant ${source.name} → ${target.name}`)
-      );
+      const ok = await updateAgent(source.agent_id, { recipients: [...current, target.name] });
+      if (!ok) setError(`Could not grant ${source.name} → ${target.name}`);
     },
     [agents, updateAgent]
   );
 
   // Revoke on edge delete (Delete/Backspace on a selected edge fires onEdgesDelete).
   const onEdgesDelete = useCallback(
-    (deleted: Edge[]) => {
+    async (deleted: Edge[]) => {
       for (const e of deleted) {
         const source = agents.find((a) => a.agent_id === e.source);
         const target = agents.find((a) => a.agent_id === e.target);
         if (!source || !target) continue;
-        updateAgent(source.agent_id, {
+        const ok = await updateAgent(source.agent_id, {
           recipients: (source.recipients ?? []).filter((n) => n !== target.name),
-        }).catch(() => setError(`Could not revoke ${source.name} → ${target.name}`));
+        });
+        if (!ok) setError(`Could not revoke ${source.name} → ${target.name}`);
       }
     },
     [agents, updateAgent]
@@ -187,13 +187,19 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
   const removeAgent = useCallback(
     async (agent: AgentSpec) => {
       if (!window.confirm(`Delete agent "${agent.name}"?`)) return;
-      await deleteAgent(agent.agent_id).catch(() => setError(`Could not delete ${agent.name}`));
-      // Backend does not cascade recipients — clean dangling references client-side.
+      const deleted = await deleteAgent(agent.agent_id);
+      if (!deleted) {
+        setError(`Could not delete ${agent.name}`);
+        return; // Backend delete failed — the agent still exists, so don't touch anyone's recipients.
+      }
+      // Backend does not cascade recipients — clean dangling references client-side, but only now
+      // that the delete is confirmed to have actually happened.
       for (const other of agents) {
         if (other.agent_id !== agent.agent_id && (other.recipients ?? []).includes(agent.name)) {
-          await updateAgent(other.agent_id, {
+          const ok = await updateAgent(other.agent_id, {
             recipients: (other.recipients ?? []).filter((n) => n !== agent.name),
-          }).catch(() => setError(`Could not clean ${other.name}'s recipients`));
+          });
+          if (!ok) setError(`Could not clean ${other.name}'s recipients`);
         }
       }
       setSelectedId(null);

@@ -159,8 +159,15 @@ interface AppState {
   agents: AgentSpec[];
   refreshAgents: () => Promise<void>;
   createAgent: (agent: Omit<AgentSpec, "agent_id">) => Promise<void>;
-  updateAgent: (agentId: string, patch: Partial<Omit<AgentSpec, "agent_id" | "name">>) => Promise<void>;
-  deleteAgent: (agentId: string) => Promise<void>;
+  /** Resolves `true` on success, `false` on a caught failure (never rejects) — the optimistic
+   *  local patch already applied either way; callers that need to surface the failure (e.g. the
+   *  roster org-chart's inline error strip) check the boolean. */
+  updateAgent: (
+    agentId: string,
+    patch: Partial<Omit<AgentSpec, "agent_id" | "name">>
+  ) => Promise<boolean>;
+  /** Resolves `true` on success, `false` on a caught failure (never rejects); see `updateAgent`. */
+  deleteAgent: (agentId: string) => Promise<boolean>;
   // --- Settings page (gear in the sidebar header) ----------------------------------------
   /** Whether the unified Settings page (Models / Skills / Config) is open. */
   settingsOpen: boolean;
@@ -329,20 +336,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   /** Shared optimistic-update shape: apply the local patch immediately, run the api call, and on
-   *  failure log it and re-sync from the server (so a failed write never leaves stale local state). */
+   *  failure log it and re-sync from the server (so a failed write never leaves stale local state).
+   *  Resolves `true` on success, `false` on a caught failure — callers that need to surface the
+   *  error (e.g. rosterchart.tsx's inline error strip) check the boolean; callers that don't care
+   *  (most of the ones below) simply ignore it. Never rejects. */
   const optimistic = useCallback(
     async (
       apply: () => void,
       call: () => Promise<unknown>,
       label: string,
       refresh: () => Promise<unknown>
-    ) => {
+    ): Promise<boolean> => {
       apply();
       try {
         await call();
+        return true;
       } catch (err) {
         console.error(label, err);
         refresh().catch(() => {});
+        return false;
       }
     },
     []
@@ -358,43 +370,46 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // Optimistically flip the local row so the sidebar icon and the Canvas renderer switch
   // immediately; the next turn re-reads the persisted mode from the server.
   const setConversationMode = useCallback(
-    (id: string, mode: Mode) =>
-      optimistic(
+    async (id: string, mode: Mode) => {
+      await optimistic(
         () => patchConversationRow(id, { mode }),
         () => api.updateConversation(id, USER_ID, { mode }),
         "failed to update conversation mode",
         refreshConversations
-      ),
+      );
+    },
     [optimistic, patchConversationRow, refreshConversations]
   );
 
   // Optimistically store the prompt on the local row; it takes effect on the next turn.
   const setConversationSystemPrompt = useCallback(
-    (id: string, prompt: string) =>
-      optimistic(
+    async (id: string, prompt: string) => {
+      await optimistic(
         () => patchConversationRow(id, { system_prompt: prompt }),
         () => api.updateConversation(id, USER_ID, { system_prompt: prompt }),
         "failed to update conversation system prompt",
         refreshConversations
-      ),
+      );
+    },
     [optimistic, patchConversationRow, refreshConversations]
   );
 
   // Optimistically merge the bounds onto the local row; they take effect on the next turn.
   const setConversationSwarmSettings = useCallback(
-    (id: string, patch: { swarm_max_parallel?: number; swarm_max_depth?: number }) =>
-      optimistic(
+    async (id: string, patch: { swarm_max_parallel?: number; swarm_max_depth?: number }) => {
+      await optimistic(
         () => patchConversationRow(id, patch),
         () => api.updateConversation(id, USER_ID, patch),
         "failed to update conversation swarm settings",
         refreshConversations
-      ),
+      );
+    },
     [optimistic, patchConversationRow, refreshConversations]
   );
 
   const setConversationProject = useCallback(
-    (id: string, projectId: string | null) =>
-      optimistic(
+    async (id: string, projectId: string | null) => {
+      await optimistic(
         () => {
           patchConversationRow(id, { project_id: projectId });
           // If the moved chat is the active one, follow it so "New Chat" lands in its new project.
@@ -403,13 +418,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         () => api.updateConversation(id, USER_ID, { project_id: projectId }),
         "failed to move conversation",
         refreshConversations
-      ),
+      );
+    },
     [activeId, optimistic, patchConversationRow, refreshConversations]
   );
 
   const setConversationPinned = useCallback(
-    (id: string, pinned: boolean) =>
-      optimistic(
+    async (id: string, pinned: boolean) => {
+      await optimistic(
         () =>
           setConversations((prev) => {
             const next = prev.map((c) =>
@@ -421,13 +437,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         () => api.updateConversation(id, USER_ID, { pinned }),
         "failed to pin conversation",
         refreshConversations
-      ),
+      );
+    },
     [optimistic, refreshConversations]
   );
 
   const setConversationArchived = useCallback(
-    (id: string, archived: boolean) =>
-      optimistic(
+    async (id: string, archived: boolean) => {
+      await optimistic(
         () => {
           // Drop it from the list immediately when archiving (unless archived are shown).
           setConversations((prev) =>
@@ -440,13 +457,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         () => api.updateConversation(id, USER_ID, { archived }),
         "failed to archive conversation",
         refreshConversations
-      ),
+      );
+    },
     [activeId, showArchived, optimistic, refreshConversations]
   );
 
   const deleteConversation = useCallback(
-    (id: string) =>
-      optimistic(
+    async (id: string) => {
+      await optimistic(
         () => {
           setConversations((prev) => prev.filter((c) => c.conversation_id !== id));
           if (activeId === id) setActiveId(null);
@@ -454,7 +472,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         () => api.deleteConversation(id, USER_ID),
         "failed to delete conversation",
         refreshConversations
-      ),
+      );
+    },
     [activeId, optimistic, refreshConversations]
   );
 
@@ -477,24 +496,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setProjectSystemPrompt = useCallback(
-    (id: string, prompt: string) =>
-      optimistic(
+    async (id: string, prompt: string) => {
+      await optimistic(
         () => patchProjectRow(id, { system_prompt: prompt }),
         () => api.updateProject(id, USER_ID, { system_prompt: prompt }),
         "failed to update project prompt",
         refreshProjects
-      ),
+      );
+    },
     [optimistic, patchProjectRow, refreshProjects]
   );
 
   const setProjectTitle = useCallback(
-    (id: string, title: string) =>
-      optimistic(
+    async (id: string, title: string) => {
+      await optimistic(
         () => patchProjectRow(id, { title }),
         () => api.updateProject(id, USER_ID, { title }),
         "failed to rename project",
         refreshProjects
-      ),
+      );
+    },
     [optimistic, patchProjectRow, refreshProjects]
   );
 
