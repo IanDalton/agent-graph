@@ -28,10 +28,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai.usage import UsageLimits
 
 from backend import kb_compiler, main, marketplace, summarization, uploads
 from backend.reasoning_split import ReasoningSplitter
-from backend.skills.copilot_capability import CopilotDeps, build_copilot_agent
+from backend.skills.copilot_capability import COPILOT_REQUEST_LIMIT, CopilotDeps, build_copilot_agent
 from backend.streaming import flush_splitter, map_stream_event
 from backend.models import capabilities as model_capabilities
 from backend.models import downloads as model_downloads
@@ -1185,7 +1186,10 @@ async def copilot_stream(body: CopilotChatRequest) -> StreamingResponse:
                 pending.append({"type": channel, "delta": text})
 
             async with agent.run_stream_events(
-                last_message.content, deps=deps, message_history=history
+                last_message.content,
+                deps=deps,
+                message_history=history,
+                usage_limits=UsageLimits(request_limit=COPILOT_REQUEST_LIMIT),
             ) as stream:
                 async for event in stream:
                     map_stream_event(

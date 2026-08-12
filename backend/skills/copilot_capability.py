@@ -28,10 +28,11 @@ proposals across them.
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.capabilities import Capability, Thinking
 
@@ -43,8 +44,16 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
 _THINKING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"]
 _DEFAULT_EFFORT = "minimal"
 
+# Ceiling on the copilot turn's model round-trips — a runaway-loop backstop (same contract as
+# subagent.py's SUBAGENT_REQUEST_LIMIT), not a quality knob. The copilot is a single stateless
+# request/response turn (propose, don't apply), so it needs far fewer round-trips than a delegated
+# worker; the caller (backend.api's /api/copilot/stream handler) passes this into
+# ``UsageLimits(request_limit=...)`` so a looping local model can't burn GPU indefinitely.
+COPILOT_REQUEST_LIMIT = int(os.getenv("COPILOT_REQUEST_LIMIT", "15"))
+
 __all__ = [
     "NAME_RE",
+    "COPILOT_REQUEST_LIMIT",
     "CopilotDeps",
     "AgentChanges",
     "COPILOT_SYSTEM_PROMPT",

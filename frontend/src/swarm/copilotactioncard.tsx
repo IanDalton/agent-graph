@@ -150,6 +150,52 @@ function resolveTarget(
   return agents.find((a) => a.name === name) ?? null;
 }
 
+// --- Stale detection (update proposals) --------------------------------------------------------
+// `AgentSpec.updated_at` is NOT a reliable staleness signal here: appcontext.tsx's `updateAgent`
+// applies its patch to local state OPTIMISTICALLY and never stamps a fresh `updated_at` on it
+// (deliberately — see agentconfigform.tsx's `original` ref comment, which depends on an
+// in-place-recipients edit NOT bumping `updated_at` so its own dirty-tracking baseline doesn't
+// move under it). So editing the same agent elsewhere (Config sheet, or a chart drag-connect)
+// while a card is up would never flip `updated_at` and this card would miss it entirely. Instead,
+// the baseline freezes the actual field VALUES this card's diff/Apply care about, and staleness is
+// a structural comparison against the live agent on every render.
+
+interface FieldSnapshot {
+  role: string;
+  instructions: string;
+  tools: string[];
+  skills: string[];
+  recipients: string[];
+}
+
+function snapshotFields(agent: AgentSpec): FieldSnapshot {
+  return {
+    role: agent.role,
+    instructions: agent.instructions,
+    tools: [...(agent.tools ?? [])],
+    skills: [...(agent.skills ?? [])],
+    recipients: [...(agent.recipients ?? [])],
+  };
+}
+
+// Order-independent (mirrors agentconfigform.tsx's `sameSet`) — a chart edge grant/revoke can
+// reorder `recipients` without changing its membership, which shouldn't itself read as "changed".
+function sameStringSet(a: string[], b: string[]): boolean {
+  return a.length === b.length && [...a].sort().join(" ") === [...b].sort().join(" ");
+}
+
+function sameFields(a: FieldSnapshot | null, b: FieldSnapshot | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.role === b.role &&
+    a.instructions === b.instructions &&
+    sameStringSet(a.tools, b.tools) &&
+    sameStringSet(a.skills, b.skills) &&
+    sameStringSet(a.recipients, b.recipients)
+  );
+}
+
 // --- Presentational bits ----------------------------------------------------------------------
 
 function Chip({ children }: { children: React.ReactNode }) {
@@ -302,23 +348,27 @@ export function CopilotActionCard({ step, onError }: { step: ToolStep; onError: 
     [agents, proposal?.kind, targetAgentId, targetName]
   );
 
-  // Stale detection: freeze the target's existence (+ updated_at, + create name-collision) the
-  // first time the proposal is SETTLED (step.tool.done), then compare against the live roster on
-  // every render. Gated on `done` for the same reason Apply is: pre-done, `target` is resolved by
-  // name only (no agent_id yet) and the args preview can still be incomplete, so capturing then
-  // could freeze a false baseline (e.g. a same-named-but-wrong match) and misfire "stale" once the
-  // real, id-resolved target is known. A plain ref (not useMemo) is used deliberately — this must
-  // write once and then stay frozen even as `proposal`/`agents` keep changing identity every render.
+  // Stale detection: freeze the target's existence (+ field values for update, + create
+  // name-collision) the first time the proposal is SETTLED (step.tool.done), then compare against
+  // the live roster on every render. Gated on `done` for the same reason Apply is: pre-done,
+  // `target` is resolved by name only (no agent_id yet) and the args preview can still be
+  // incomplete, so capturing then could freeze a false baseline (e.g. a same-named-but-wrong
+  // match) and misfire "stale" once the real, id-resolved target is known. A plain ref (not
+  // useMemo) is used deliberately — this must write once and then stay frozen even as
+  // `proposal`/`agents` keep changing identity every render.
   const capturedBaselineRef = useRef<
     | { kind: "create"; collided: boolean }
-    | { kind: "update" | "delete"; existed: boolean; updatedAt: string | undefined }
+    | { kind: "update"; existed: boolean; fields: FieldSnapshot | null }
+    | { kind: "delete"; existed: boolean }
     | null
   >(null);
   if (proposal && step.tool.done && capturedBaselineRef.current === null) {
     capturedBaselineRef.current =
       proposal.kind === "create"
         ? { kind: "create", collided: agents.some((a) => a.name === proposal.name) }
-        : { kind: proposal.kind, existed: !!target, updatedAt: target?.updated_at };
+        : proposal.kind === "update"
+          ? { kind: "update", existed: !!target, fields: target ? snapshotFields(target) : null }
+          : { kind: "delete", existed: !!target };
   }
   const baseline = capturedBaselineRef.current;
 
@@ -330,7 +380,10 @@ export function CopilotActionCard({ step, onError }: { step: ToolStep; onError: 
     if (baseline.kind === "create") return false;
     const existsNow = !!target;
     if (existsNow !== baseline.existed) return true;
-    if (existsNow && target?.updated_at !== baseline.updatedAt) return true;
+    if (proposal.kind === "update" && baseline.kind === "update") {
+      const liveFields = existsNow && target ? snapshotFields(target) : null;
+      if (!sameFields(liveFields, baseline.fields)) return true;
+    }
     return false;
   }, [proposal, baseline, agents, target]);
 

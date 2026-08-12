@@ -184,3 +184,64 @@ def test_copilot_stream_emits_proposal_frames(monkeypatch: pytest.MonkeyPatch) -
 
     assert any(f.get("type") == "final" for f in frames)
     assert not any(f.get("type") == "error" for f in frames)
+
+
+def _looping_script() -> FunctionModel:
+    """Scripted streaming FunctionModel that proposes the same agent on every single call and
+    never answers with plain text — i.e. it never terminates on its own. Used to prove the
+    endpoint's ``UsageLimits(request_limit=COPILOT_REQUEST_LIMIT)`` backstop is what actually cuts
+    a runaway model off (not just "well-behaved models happen to stop")."""
+
+    async def stream(messages: list, _info):
+        yield {
+            0: DeltaToolCall(
+                name="propose_create_agent",
+                json_args=json.dumps(
+                    {
+                        "name": "data-analyst",
+                        "role": "analyze data",
+                        "instructions": "You analyze data on request.",
+                        "tools": ["web"],
+                        "skills": [],
+                        "recipients": [],
+                        "change_description": "add a data analyst",
+                    }
+                ),
+                tool_call_id=f"call{len(messages)}",
+            )
+        }
+
+    return FunctionModel(stream_function=stream)
+
+
+def test_copilot_stream_enforces_request_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A model that never stops calling tools must be cut off by COPILOT_REQUEST_LIMIT (surfaced
+    as an ``error`` SSE frame via the endpoint's existing broad except), not run forever — same
+    runaway-loop-backstop contract as subagent/deep-research/memory-curator's UsageLimits caps."""
+
+    async def fake_list_agent_specs(_db, _user_id, limit: int = 50):
+        return ROSTER
+
+    async def fake_list_skills(_db, _user_id, limit: int = 100):
+        return SKILLS
+
+    monkeypatch.setattr(repo, "list_agent_specs", fake_list_agent_specs)
+    monkeypatch.setattr(repo, "list_skills", fake_list_skills)
+    monkeypatch.setattr("backend.api.resolve_model", lambda _label: _looping_script())
+    monkeypatch.setattr("backend.api.COPILOT_REQUEST_LIMIT", 2)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/copilot/stream",
+        json={
+            "user_id": "u1",
+            "messages": [{"role": "user", "content": "add a data analyst"}],
+        },
+    )
+    assert resp.status_code == 200
+    frames = _sse_frames(resp)
+
+    error_frames = [f for f in frames if f.get("type") == "error"]
+    assert len(error_frames) == 1
+    assert "UsageLimitExceeded" in error_frames[0]["message"]
+    assert not any(f.get("type") == "final" for f in frames)
