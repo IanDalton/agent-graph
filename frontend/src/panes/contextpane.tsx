@@ -83,8 +83,8 @@ function SelectRow({
 /** Per-conversation custom system prompt. Edits live in local state while typing and are saved
  *  (PATCH) on blur, so it's not a request per keystroke. Appended to the base prompt server-side. */
 function SystemPromptRow() {
-  const { config, conversations, activeId, setConversationSystemPrompt } = useApp();
-  const stored = conversations.find((c) => c.conversation_id === activeId)?.system_prompt ?? "";
+  const { config, activeConversation, activeId, setConversationSystemPrompt } = useApp();
+  const stored = activeConversation?.system_prompt ?? "";
   const [draft, setDraft] = useState(stored);
 
   // Re-seed the draft when the active conversation (or its stored prompt) changes, so switching
@@ -140,10 +140,10 @@ function rangeOptions([lo, hi]: [number, number]): string[] {
 /** Per-conversation swarm bounds (swarm mode only). Each dropdown saves immediately (one PATCH per
  *  change) and takes effect on the next turn; an unset value shows the server's config default. */
 function SwarmSettingsRows() {
-  const { config, conversations, activeId, setConversationSwarmSettings } = useApp();
+  const { config, activeConversation, activeId, setConversationSwarmSettings } = useApp();
   const swarm = config?.swarm;
   if (!swarm || !activeId) return null;
-  const conv = conversations.find((c) => c.conversation_id === activeId);
+  const conv = activeConversation;
   const parallel = conv?.swarm_max_parallel ?? swarm.max_parallel;
   const depth = conv?.swarm_max_depth ?? swarm.max_depth;
   return (
@@ -228,9 +228,8 @@ function SkillsRow() {
 }
 
 function ConfigCard() {
-  const { config, model, setModel, effort, setEffort, conversations, activeId } = useApp();
-  const isSwarm =
-    conversations.find((c) => c.conversation_id === activeId)?.mode === "swarm";
+  const { config, model, setModel, effort, setEffort, activeConversation } = useApp();
+  const isSwarm = activeConversation?.mode === "swarm";
 
   return (
     <Card>
@@ -300,8 +299,8 @@ const CONTEXT_PARTS = [
  *  definitions / message history. Refetches on conversation switch, model change, and after each
  *  completed turn (the shared `refreshKey` bump). Mirrors SummaryCard's fetch/cancel pattern. */
 function ContextWindowCard({ refreshKey }: { refreshKey: number }) {
-  const { activeId, userId, model, config, conversations } = useApp();
-  const mode = conversations.find((c) => c.conversation_id === activeId)?.mode ?? "regular";
+  const { activeId, userId, model, config, activeConversation } = useApp();
+  const mode = activeConversation?.mode ?? "regular";
   // The model that will actually be used for the next turn (selection overrides the server default).
   const effectiveModel = model || config?.model || "";
   const [usage, setUsage] = useState<ContextUsage | null>(null);
@@ -522,10 +521,9 @@ function UserProfileCard({ refreshKey }: { refreshKey: number }) {
  *  the chat), the pane flips to the Documents tab automatically.
  *  Future modes extend this (Research → sources, Council → consensus doc). */
 export function ContextPane({ refreshKey }: { refreshKey: number }) {
-  const { featuredDoc, conversations, activeId } = useApp();
+  const { featuredDoc, activeConversation } = useApp();
   const [tab, setTab] = useState("context");
-  const isSwarm =
-    conversations.find((c) => c.conversation_id === activeId)?.mode === "swarm";
+  const isSwarm = activeConversation?.mode === "swarm";
 
   useEffect(() => {
     if (featuredDoc) setTab("documents");

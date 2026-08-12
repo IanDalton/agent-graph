@@ -32,6 +32,7 @@ from dotenv import load_dotenv
 
 from backend.db import repository as repo
 from backend.db.arcade_db import ArcadeClient
+from backend.http_retry import client_or, request_with_retry
 
 load_dotenv()
 
@@ -122,35 +123,17 @@ class MarketplaceClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    def _backoff(self, attempt: int) -> float:
-        return min(self.retry_base_delay * (2 ** attempt), self.retry_max_delay)
-
     async def _get_with_retry(self, url: str) -> httpx.Response:
         """GET ``url``, retrying transport errors / 5xx with capped backoff; raises a final 4xx/5xx."""
-        last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                resp = await self._client.get(url)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    logger.warning(
-                        "marketplace transport error on %s (attempt %d/%d): %s; retrying",
-                        url, attempt + 1, self.max_retries + 1, exc,
-                    )
-                    await asyncio.sleep(self._backoff(attempt))
-                    continue
-                break
-            if resp.status_code >= 500 and attempt < self.max_retries:
-                last_exc = httpx.HTTPStatusError(
-                    f"{resp.status_code} from {url}", request=resp.request, response=resp
-                )
-                await asyncio.sleep(self._backoff(attempt))
-                continue
-            resp.raise_for_status()
-            return resp
-        assert last_exc is not None
-        raise last_exc
+        return await request_with_retry(
+            lambda: self._client.get(url),
+            max_retries=self.max_retries,
+            base_delay=self.retry_base_delay,
+            max_delay=self.retry_max_delay,
+            logger=logger,
+            label="marketplace",
+            target=url,
+        )
 
     def _raw_url(self, path: str) -> str:
         return f"https://raw.githubusercontent.com/{self.repo_slug}/{self.ref}/{path}"
@@ -245,12 +228,10 @@ async def sync(
     list the catalog returns an error summary; a per-skill failure is collected and the rest proceed.
     ``client`` is a test seam — production builds one from env.
     """
-    own_client = client is None
-    mc = client or MarketplaceClient()
-    source = f"{mc.repo_slug}@{mc.ref}"
     synced: list[str] = []
     errors: list[dict[str, str]] = []
-    try:
+    async with client_or(client, MarketplaceClient) as mc:
+        source = f"{mc.repo_slug}@{mc.ref}"
         try:
             catalog = await mc.list_catalog()
         except Exception as exc:  # noqa: BLE001 — surface as a summary error, never raise.
@@ -277,9 +258,6 @@ async def sync(
             except Exception as exc:  # noqa: BLE001 — one bad skill must not abort the sync.
                 logger.warning("failed to sync skill %r", name, exc_info=True)
                 errors.append({"name": name, "error": str(exc)})
-    finally:
-        if own_client:
-            await mc.aclose()
     return {"synced": synced, "errors": errors, "source": source}
 
 
@@ -292,15 +270,11 @@ async def catalog(client: MarketplaceClient | None = None) -> list[dict[str, str
     than dropping out. A failure to list the catalog raises — the API handler maps it to ``[]``.
     ``client`` is a test seam; production builds one from env.
     """
-    own_client = client is None
-    mc = client or MarketplaceClient()
-    key = f"{mc.repo_slug}@{mc.ref}"
-    cached = _catalog_cache.get(key)
-    if cached is not None and (time.time() - cached[0]) < _CATALOG_TTL_SECONDS:
-        if own_client:
-            await mc.aclose()
-        return cached[1]
-    try:
+    async with client_or(client, MarketplaceClient) as mc:
+        key = f"{mc.repo_slug}@{mc.ref}"
+        cached = _catalog_cache.get(key)
+        if cached is not None and (time.time() - cached[0]) < _CATALOG_TTL_SECONDS:
+            return cached[1]
         names = sorted((await mc.list_catalog()).keys())
 
         async def _meta(name: str) -> dict[str, str]:
@@ -313,9 +287,6 @@ async def catalog(client: MarketplaceClient | None = None) -> list[dict[str, str
         items = list(await asyncio.gather(*(_meta(n) for n in names)))
         _catalog_cache[key] = (time.time(), items)
         return items
-    finally:
-        if own_client:
-            await mc.aclose()
 
 
 __all__ = ["MarketplaceClient", "sync", "catalog", "_parse_frontmatter"]

@@ -24,16 +24,7 @@ from uuid import uuid4
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import Capability, Hooks
-from pydantic_ai.messages import (
-    FunctionToolCallEvent,
-    FunctionToolResultEvent,
-    PartDeltaEvent,
-    PartStartEvent,
-    TextPart,
-    TextPartDelta,
-    ThinkingPartDelta,
-    ToolCallPart,
-)
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.models import Model
 from pydantic_ai.usage import UsageLimits
 
@@ -41,6 +32,7 @@ from backend.db import repository as repo
 from backend.db.dependencies import GraphDependencies
 from backend.model_selection import resolve_model
 from backend.skills.skill_capability import build_skills, skill_use_frame
+from backend.skills.system_prompt import skill_listing_lines
 from backend.reasoning_split import ReasoningSplitter
 from backend.schemas.document_schemas import DocumentInfo
 from backend.schemas.swarm_schemas import (
@@ -49,7 +41,7 @@ from backend.schemas.swarm_schemas import (
     SendMessagesArgs,
     SwarmRunResult,
 )
-from backend.serialization import _jsonable
+from backend.streaming import flush_splitter, iter_result_documents, map_stream_event
 
 logger = logging.getLogger("agent_graph.subagent")
 
@@ -176,11 +168,7 @@ async def _assigned_skills_block(deps: GraphDependencies, skills: list[str]) -> 
     except Exception:  # noqa: BLE001 — skill recall is best-effort; never abort the dispatch.
         logger.warning("assigned-skills lookup failed; continuing without it", exc_info=True)
         return ""
-    lines: list[str] = []
-    for name in skills:
-        meta = catalog.get(name)
-        description = (meta.get("description") if meta else "") or ""
-        lines.append(f"- {name}: {description}" if description else f"- {name}")
+    lines = skill_listing_lines(skills, catalog)
     if not lines:
         return ""
     return (
@@ -316,6 +304,12 @@ def build_communication_capability() -> Capability:
     return capability
 
 
+# The delegate's own document-producing tools — deliberately NOT send_message/deep_research:
+# documents made further down the chart already ride back on that dispatch's report, so
+# collecting them here too would double the artifact cards.
+_COLLECTED_DOCUMENT_TOOLS = frozenset({"create_document", "run_python"})
+
+
 def _document_collector(bucket: list[DocumentInfo]) -> Hooks:
     """Hooks that record every document a sub-agent persists, for the outcome's ``documents``.
 
@@ -330,11 +324,13 @@ def _document_collector(bucket: list[DocumentInfo]) -> Hooks:
     async def _collect(
         ctx: Any, *, call: ToolCallPart, tool_def: Any, args: Any, result: Any
     ) -> Any:
-        if call.tool_name == "create_document" and isinstance(result, DocumentInfo):
-            bucket.append(result)
-        elif call.tool_name == "run_python":
-            docs = getattr(result, "documents", None) or []
-            bucket.extend(d for d in docs if isinstance(d, DocumentInfo))
+        bucket.extend(
+            doc
+            for doc in iter_result_documents(
+                call.tool_name, result, tools=_COLLECTED_DOCUMENT_TOOLS
+            )
+            if isinstance(doc, DocumentInfo)
+        )
         return result
 
     return hooks
@@ -456,60 +452,32 @@ async def run_subagent(
             output += text
         emit({"type": channel, "delta": text})
 
+    def namespaced(tool_call_id: Any) -> str:
+        # Namespace by instance so the UI's tool_result->tool_call match never collides with
+        # the orchestrator or a sibling running the same spec.
+        return f"{instance_id}:{'' if tool_call_id is None else tool_call_id}"
+
     emit({"type": "agent_start"})
     try:
         async with agent.run_stream_events(
             prompt, deps=sub_deps, usage_limits=limits
         ) as stream:
             async for event in stream:
-                if isinstance(event, FunctionToolCallEvent):
-                    args = _jsonable(event.part.args)
-                    emit({
-                        "type": "tool_call",
-                        "tool_name": event.part.tool_name,
-                        # Namespace by instance so the UI's tool_result->tool_call match never
-                        # collides with the orchestrator or a sibling running the same spec.
-                        "tool_call_id": f"{instance_id}:{event.part.tool_call_id}",
-                        "args": args,
-                    })
-                    # Surface "Using skill X" the moment a specialist invokes one (tagged like the
-                    # other frames so it lands in the specialist's bubble).
-                    skill_frame = skill_use_frame(event.part.tool_name, args)
-                    if skill_frame is not None:
-                        emit(skill_frame)
-                    continue
-                if isinstance(event, FunctionToolResultEvent):
-                    part = event.part
-                    emit({
-                        "type": "tool_result",
-                        "tool_name": getattr(part, "tool_name", None),
-                        "tool_call_id": f"{instance_id}:{getattr(part, 'tool_call_id', '')}",
-                        "content": _jsonable(getattr(part, "content", None)),
-                    })
-                    # Documents are NOT emitted here — they ride back on the report and the
-                    # orchestrator's _document_events path turns them into artifact cards
-                    # (emitting them here too would double the cards).
-                    continue
-
-                node = event
-                if isinstance(event, PartStartEvent):
-                    node = event.part
-                elif isinstance(event, PartDeltaEvent):
-                    node = event.delta
-
-                if isinstance(node, ThinkingPartDelta):
-                    if node.content_delta:
-                        for channel, text in splitter.feed_thinking(node.content_delta):
-                            route(channel, text)
-                elif isinstance(node, TextPart):
-                    for channel, text in splitter.feed_text(node.content):
-                        route(channel, text)
-                elif isinstance(node, TextPartDelta):
-                    for channel, text in splitter.feed_text(node.content_delta):
-                        route(channel, text)
+                # Shared frame mapping (backend.streaming). skill_use_frame surfaces "Using skill
+                # X" the moment a specialist invokes one (tagged via emit like the other frames so
+                # it lands in the specialist's bubble). No on_tool_result document frames here —
+                # documents ride back on the report and the orchestrator's _document_events path
+                # turns them into artifact cards (emitting them here too would double the cards).
+                map_stream_event(
+                    event,
+                    splitter=splitter,
+                    emit=emit,
+                    route=route,
+                    skill_frame=skill_use_frame,
+                    tool_call_id=namespaced,
+                )
         # Release any partial-tag tail the splitter held back at the very end.
-        for channel, text in splitter.flush():
-            route(channel, text)
+        flush_splitter(splitter, route)
     except Exception as exc:  # noqa: BLE001 — a broken delegate must never abort the orchestrator.
         logger.warning("sub-agent run failed: %s: %s", type(exc).__name__, exc, exc_info=True)
         return SubagentOutcome(

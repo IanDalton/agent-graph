@@ -13,14 +13,12 @@ Run it with::
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import json
 import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Awaitable, Callable, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import re
 
@@ -30,7 +28,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from backend import kb_compiler, main, marketplace, summarization
+from backend import kb_compiler, main, marketplace, summarization, uploads
+from backend.models import capabilities as model_capabilities
 from backend.models import downloads as model_downloads
 from backend.models import hardware as hw_models
 from backend.models import huggingface as hf_models
@@ -197,22 +196,35 @@ async def get_config() -> dict[str, Any]:
 # --------------------------------------------------------------------- conversations
 
 
+def _checked_mode(v: str | None) -> str | None:
+    """Validate a conversation mode against the registry (``main.MODES`` is the source of truth)."""
+    if v is not None and v not in main.MODES:
+        raise ValueError(f"mode must be one of: {', '.join(main.MODES)}")
+    return v
+
+
 class NewConversation(BaseModel):
     user_id: str = "default"
     title: str | None = None
-    # The conversation's agent profile at creation (see backend.main.MODES). Changeable later
-    # via PATCH /api/conversations/{id}.
-    mode: Literal["regular", "research", "swarm"] = "regular"
+    # The conversation's agent profile at creation (validated against backend.main.MODES).
+    # Changeable later via PATCH /api/conversations/{id}.
+    mode: str = main.DEFAULT_MODE
     # Optional owning project: the chat is created inside this project (inherits its system prompt
     # + reference documents, shows under its sidebar group). Omit for an ungrouped chat.
     project_id: str | None = None
+
+    @field_validator("mode")
+    @classmethod
+    def _check_mode(cls, v: str) -> str:
+        _checked_mode(v)
+        return v
 
 
 class UpdateConversation(BaseModel):
     user_id: str = "default"
     # Partial update: only the fields actually sent are applied (tracked via model_fields_set, so
     # system_prompt="" can clear the prompt while an omitted field is left untouched).
-    mode: Literal["regular", "research", "swarm"] | None = None
+    mode: str | None = None
     # The conversation's custom system prompt, appended to the base prompt at run time.
     system_prompt: str | None = None
     # Per-conversation swarm bounds (swarm mode), validated to the ranges in /api/config.
@@ -222,13 +234,16 @@ class UpdateConversation(BaseModel):
     swarm_max_depth: int | None = Field(
         None, ge=SWARM_MAX_DEPTH_RANGE[0], le=SWARM_MAX_DEPTH_RANGE[1]
     )
-    # Marketplace skills enabled for this conversation (by skill name). Empty list clears them.
-    enabled_skills: list[str] | None = None
     # Move the conversation into a project (id) or out of one (null = ungrouped).
     project_id: str | None = None
     # Lifecycle flags: archive hides it from the default list; pin floats it to the top.
     archived: bool | None = None
     pinned: bool | None = None
+
+    @field_validator("mode")
+    @classmethod
+    def _check_mode(cls, v: str | None) -> str | None:
+        return _checked_mode(v)
 
 
 @app.get("/api/conversations")
@@ -294,11 +309,6 @@ async def update_conversation(
                 updated["swarm_max_parallel"] = body.swarm_max_parallel
             if "swarm_max_depth" in fields:
                 updated["swarm_max_depth"] = body.swarm_max_depth
-        if "enabled_skills" in fields:
-            await repo.set_conversation_enabled_skills(
-                db, conversation_id, body.enabled_skills or []
-            )
-            updated["enabled_skills"] = body.enabled_skills or []
         if "project_id" in fields:
             await repo.set_conversation_project_id(db, conversation_id, body.project_id)
             updated["project_id"] = body.project_id
@@ -611,50 +621,35 @@ async def upload_project_document(
 ) -> dict[str, Any]:
     """Persist an uploaded file as a project reference document (decoded + embedded like a chat upload).
 
-    Mirrors stream_run's upload-persist: binary mimes stay base64, text is decoded and (when
-    embeddings are configured) embedded so search_project_documents can rank it.
+    Shares stream_run's upload-persist pipeline (:func:`backend.uploads.persist_upload`): binary
+    mimes stay base64, text is decoded and (when embeddings are configured) embedded so
+    search_project_documents can rank it.
     """
-    try:
-        size = len(base64.b64decode(body.data, validate=True))
-    except (binascii.Error, ValueError):
-        raise HTTPException(status_code=400, detail="attachment is not valid base64")
-    if size > _MAX_ATTACHMENT_BYTES:
-        raise HTTPException(status_code=400, detail="attachment exceeds the size limit")
-
-    mime = body.mime_type or "application/octet-stream"
-    name = body.filename or "upload"
-    if main._is_binary_attachment(mime):
-        body_text, encoding = body.data, "base64"
-    else:
-        body_text = base64.b64decode(body.data).decode("utf-8", errors="replace")
-        encoding = "text"
-    embedding = None
-    if encoding == "text" and embeddings_enabled():
-        try:
-            async with Embedder.from_env() as embedder:
-                embedding = await embedder.embed(body_text)
-        except Exception:  # noqa: BLE001 — embedding is best-effort; degrade to LIKE search.
-            logger.warning("embedding project upload %r failed", name, exc_info=True)
-    async with _client_for(body.user_id, ensure=True) as db:
-        document_id = await repo.create_document(
+    _check_upload(body.data, "attachment")
+    # Embedder.from_env() is inert when EMBED_MODEL is unset (embed returns None), so this is the
+    # same "embed only when configured" behavior without a separate enabled check.
+    async with (
+        _client_for(body.user_id, ensure=True) as db,
+        Embedder.from_env() as embedder,
+    ):
+        info = await uploads.persist_upload(
             db,
             body.user_id,
-            title=name,
-            content=body_text,
-            mime_type=mime,
-            encoding=encoding,
+            filename=body.filename,
+            mime_type=body.mime_type,
+            data=body.data,
             project_id=project_id,
-            embedding=embedding,
             vertex_type="KbSource",
+            embedder=embedder,
         )
     # Auto-compile this project's knowledge base (debounced + best-effort; coalesces bulk uploads).
     kb_compiler.schedule_kb_compile(body.user_id, project_id, _client_for)
     return {
-        "document_id": document_id,
+        "document_id": info["document_id"],
         "project_id": project_id,
-        "title": name,
-        "mime_type": mime,
-        "encoding": encoding,
+        "title": info["filename"],
+        "mime_type": info["mime_type"],
+        "encoding": info["encoding"],
     }
 
 
@@ -676,7 +671,7 @@ async def get_project_kb(project_id: str, user_id: str = "default") -> dict[str,
 @app.post("/api/projects/{project_id}/kb/rebuild")
 async def rebuild_project_kb(project_id: str, user_id: str = "default") -> dict[str, Any]:
     """Kick a full knowledge-base rebuild for a project in the background. Returns the new status."""
-    kb_compiler.schedule_kb_compile(user_id, project_id, _client_for, full=True, delay=0)
+    kb_compiler.schedule_kb_compile(user_id, project_id, _client_for, delay=0)
     return {"status": "compiling" if kb_compiler.KB_COMPILE_ENABLED else "idle"}
 
 
@@ -798,8 +793,9 @@ async def skills_catalog(user_id: str = "default") -> list[dict[str, Any]]:
 async def uninstall_skill(name: str, user_id: str = "default") -> dict[str, Any]:
     """Remove a skill from the user's library (404 if they don't have it). Does not touch chats.
 
-    A conversation that still lists the skill in its `enabled_skills` simply won't find it on the
-    next turn (load_skill returns "re-sync" guidance) — the same tolerant contract as a stale id.
+    The active skill set is re-read from the library each turn, so removal simply takes effect on
+    the next turn (a stale reference gets load_skill's "re-sync" guidance) — the same tolerant
+    contract as a stale id.
     """
     async with _client_for(user_id, ensure=True) as db:
         deleted = await repo.delete_skill(db, user_id, name)
@@ -986,6 +982,19 @@ _MAX_ATTACHMENTS = 5
 _MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MB decoded per file
 
 
+def _check_upload(data: str, what: str) -> None:
+    """400 when an uploaded payload isn't valid base64 or exceeds the decoded size cap.
+
+    Shared by chat attachments and project uploads so both enforce the same limit; ``what``
+    names the offending file in the error detail.
+    """
+    size = uploads.decoded_size(data)
+    if size is None:
+        raise HTTPException(status_code=400, detail=f"{what} is not valid base64")
+    if size > _MAX_ATTACHMENT_BYTES:
+        raise HTTPException(status_code=400, detail=f"{what} exceeds the size limit")
+
+
 class Attachment(BaseModel):
     """One uploaded file: base64-encoded bytes plus its name and mime type."""
 
@@ -1031,16 +1040,7 @@ async def chat_stream(body: ChatRequest) -> StreamingResponse:
             status_code=400, detail=f"too many attachments (max {_MAX_ATTACHMENTS})"
         )
     for att in body.attachments:
-        try:
-            size = len(base64.b64decode(att.data, validate=True))
-        except (binascii.Error, ValueError):
-            raise HTTPException(
-                status_code=400, detail=f"attachment {att.filename!r} is not valid base64"
-            )
-        if size > _MAX_ATTACHMENT_BYTES:
-            raise HTTPException(
-                status_code=400, detail=f"attachment {att.filename!r} exceeds the size limit"
-            )
+        _check_upload(att.data, f"attachment {att.filename!r}")
 
     async def event_source() -> AsyncIterator[str]:
         try:
@@ -1124,17 +1124,33 @@ async def _load_hardware() -> hw_models.HardwareProfile:
 
 def _alias_for(filename: str) -> str:
     """A short llama-server ``--alias`` derived from a GGUF filename (its stem)."""
-    return filename[:-5] if filename.lower().endswith(".gguf") else filename
+    return model_library.gguf_stem(filename)
+
+
+def _checked_filename(filename: str) -> str:
+    """Reject a model filename containing path separators or ``..`` (path-traversal guard)."""
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="invalid filename")
+    return filename
 
 
 @app.get("/api/models")
 async def list_local_models() -> list[dict[str, Any]]:
-    """The downloaded GGUF models (filesystem manifest, reconciled with on-disk files). Tolerant."""
+    """The downloaded GGUF models (filesystem manifest, reconciled with on-disk files). Tolerant.
+
+    Each model carries a heuristic ``capabilities`` map (vision/reasoning/audio/tools) derived from
+    its repo id + filename, so the UI can show capability icons. Local GGUFs have no HF tags.
+    """
     try:
-        return model_library.scan_models_dir()
+        models = model_library.scan_models_dir()
     except Exception:  # noqa: BLE001
         logger.warning("list_local_models failed", exc_info=True)
         return []
+    for m in models:
+        m["capabilities"] = model_capabilities.derive(
+            f"{m.get('repo_id', '')} {m.get('filename', '')}"
+        )
+    return models
 
 
 @app.get("/api/hardware")
@@ -1190,8 +1206,19 @@ async def detect_hardware() -> dict[str, Any]:
 async def search_models(
     query: str = "", sort: str = "downloads", limit: int = 30
 ) -> list[dict[str, Any]]:
-    """Search HuggingFace for GGUF models, or browse by ``sort`` when ``query`` is empty. Tolerant → ``[]``."""
-    return await hf_models.search(query, limit=max(1, min(limit, 100)), sort=sort)
+    """Search HuggingFace for GGUF models, or browse by ``sort`` when ``query`` is empty. Tolerant → ``[]``.
+
+    Each result carries a heuristic ``capabilities`` map (vision/reasoning/audio/tools) derived from
+    its repo id + HF ``tags``/``pipeline_tag``, for the Discover tab's capability icons.
+    """
+    results = await hf_models.search(query, limit=max(1, min(limit, 100)), sort=sort)
+    for r in results:
+        r["capabilities"] = model_capabilities.derive(
+            r.get("repo_id", ""),
+            tags=r.get("tags"),
+            pipeline_tag=r.get("pipeline_tag"),
+        )
+    return results
 
 
 @app.get("/api/models/repo/{repo_id:path}/files")
@@ -1243,7 +1270,11 @@ async def recommend_model(body: RecommendRequest) -> dict[str, Any]:
     )
     filename = body.filename or "model.gguf"
     model_path = str(model_library.models_dir() / filename)
-    command = model_recommend.launch_command(model_path, rec, alias=_alias_for(filename))
+    # Surface the sidecar chat-template override (if present) in the copyable command too.
+    sidecar = model_library.chat_template_for(filename)
+    command = model_recommend.launch_command(
+        model_path, rec, alias=_alias_for(filename), chat_template_path=sidecar
+    )
     command_hf = (
         model_recommend.launch_command_hf(body.repo_id, body.quant, rec) if body.repo_id else ""
     )
@@ -1331,8 +1362,7 @@ async def list_active_downloads() -> list[dict[str, Any]]:
 @app.delete("/api/models/{filename}")
 async def delete_local_model(filename: str) -> dict[str, Any]:
     """Delete a downloaded GGUF + its manifest entry (404 if absent). Path-traversal guarded."""
-    if "/" in filename or "\\" in filename or ".." in filename:
-        raise HTTPException(status_code=400, detail="invalid filename")
+    filename = _checked_filename(filename)
     base = model_library.models_dir().resolve()
     target = (base / filename).resolve()
     if target.parent != base:
@@ -1376,9 +1406,7 @@ async def load_llamacpp_model(body: LoadModelRequest) -> dict[str, Any]:
     When the server isn't a manageable local Docker container (no socket, container not found, or a
     remote ``LLAMACPP_BASE_URL``), returns ``{ok:false, unmanaged:true}`` so the UI can disable Load.
     """
-    filename = body.filename
-    if "/" in filename or "\\" in filename or ".." in filename:
-        raise HTTPException(status_code=400, detail="invalid filename")
+    filename = _checked_filename(body.filename)
     try:
         models = model_library.scan_models_dir()
     except Exception:  # noqa: BLE001
@@ -1409,8 +1437,14 @@ async def load_llamacpp_model(body: LoadModelRequest) -> dict[str, Any]:
         kv_cache_type=body.kv_cache_type,
     )
     alias = f"{model_library.LOCAL_PREFIX}{_alias_for(filename)}"
+    # A sidecar chat-template (``<stem>.chat_template.jinja`` beside the GGUF) overrides an embedded
+    # template that breaks llama.cpp's tool-call parser; normalize its path to the container's /models.
+    sidecar = model_library.chat_template_for(filename)
+    chat_template_path = f"/models/{os.path.basename(sidecar)}" if sidecar else ""
     # The server-cuda image's entrypoint IS llama-server, so the container command is the flags only.
-    argv = model_recommend.launch_argv(f"/models/{filename}", rec, alias=alias)[1:]
+    argv = model_recommend.launch_argv(
+        f"/models/{filename}", rec, alias=alias, chat_template_path=chat_template_path
+    )[1:]
 
     base = os.getenv("LLAMACPP_BASE_URL", DEFAULT_LLAMACPP_BASE_URL).rstrip("/")
     api_key = os.getenv("LLAMACPP_API_KEY") or "api-key-not-set"

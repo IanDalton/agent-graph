@@ -155,6 +155,21 @@ async def user_profile_block(deps: GraphDependencies) -> str:
     return "What we know about this user (durable profile, curated from past conversations):\n" + profile
 
 
+def skill_listing_lines(names: Iterable[str], catalog: dict[Any, dict]) -> list[str]:
+    """Render ``- name: description`` lines for ``names``, descriptions looked up in ``catalog``.
+
+    The shared formatter behind the three skill listings (the agent's enabled skills, the swarm
+    orchestrator's library view, and a sub-agent's assigned skills — see
+    :mod:`backend.skills.subagent`): one line per name, the description omitted when empty.
+    """
+    lines: list[str] = []
+    for name in names:
+        meta = catalog.get(name)
+        description = (meta.get("description") if meta else "") or ""
+        lines.append(f"- {name}: {description}" if description else f"- {name}")
+    return lines
+
+
 async def enabled_skills_block(deps: GraphDependencies) -> str:
     """Build the 'skills available to you' block, or "" when none are active.
 
@@ -173,11 +188,7 @@ async def enabled_skills_block(deps: GraphDependencies) -> str:
     except Exception:  # noqa: BLE001 — skill recall is best-effort; never abort the run.
         logger.warning("enabled-skills lookup failed; continuing without it", exc_info=True)
         return ""
-    lines: list[str] = []
-    for name in names:
-        meta = catalog.get(name)
-        description = (meta.get("description") if meta else "") or ""
-        lines.append(f"- {name}: {description}" if description else f"- {name}")
+    lines = skill_listing_lines(names, catalog)
     if not lines:
         return ""
     return (
@@ -199,13 +210,10 @@ async def available_skills_block(deps: GraphDependencies) -> str:
     except Exception:  # noqa: BLE001 — skill recall is best-effort; never abort the run.
         logger.warning("library-skills lookup failed; continuing without it", exc_info=True)
         return ""
-    lines: list[str] = []
-    for row in rows:
-        name = row.get("name")
-        if not name:
-            continue
-        description = row.get("description") or ""
-        lines.append(f"- {name}: {description}" if description else f"- {name}")
+    named = [row for row in rows if row.get("name")]
+    lines = skill_listing_lines(
+        [row["name"] for row in named], {row["name"]: row for row in named}
+    )
     if not lines:
         return ""
     return (

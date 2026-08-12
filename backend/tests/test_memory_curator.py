@@ -82,7 +82,7 @@ def _deps(db: Any) -> GraphDependencies:
 def test_maybe_curate_skips_below_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
     called = {"n": 0}
 
-    async def _spy(_deps: GraphDependencies) -> None:
+    async def _spy(_deps: GraphDependencies, count: int | None = None) -> None:
         called["n"] += 1
 
     monkeypatch.setattr(memory_curator, "curate_memory", _spy)
@@ -96,7 +96,7 @@ def test_maybe_curate_skips_below_threshold(monkeypatch: pytest.MonkeyPatch) -> 
 def test_maybe_curate_runs_at_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
     called = {"n": 0}
 
-    async def _spy(_deps: GraphDependencies) -> None:
+    async def _spy(_deps: GraphDependencies, count: int | None = None) -> None:
         called["n"] += 1
 
     monkeypatch.setattr(memory_curator, "curate_memory", _spy)
@@ -110,7 +110,7 @@ def test_maybe_curate_runs_at_threshold(monkeypatch: pytest.MonkeyPatch) -> None
 def test_maybe_curate_disabled_kill_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     called = {"n": 0}
 
-    async def _spy(_deps: GraphDependencies) -> None:
+    async def _spy(_deps: GraphDependencies, count: int | None = None) -> None:
         called["n"] += 1
 
     monkeypatch.setattr(memory_curator, "curate_memory", _spy)
@@ -123,7 +123,7 @@ def test_maybe_curate_disabled_kill_switch(monkeypatch: pytest.MonkeyPatch) -> N
 def test_maybe_curate_skips_empty_conversation(monkeypatch: pytest.MonkeyPatch) -> None:
     called = {"n": 0}
 
-    async def _spy(_deps: GraphDependencies) -> None:
+    async def _spy(_deps: GraphDependencies, count: int | None = None) -> None:
         called["n"] += 1
 
     monkeypatch.setattr(memory_curator, "curate_memory", _spy)

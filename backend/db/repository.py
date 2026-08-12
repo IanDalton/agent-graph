@@ -17,6 +17,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -43,6 +44,55 @@ def _affected(result: list[dict[str, Any]]) -> int:
     if result and isinstance(result[0], dict) and "count" in result[0]:
         return int(result[0]["count"])
     return len(result)
+
+
+def _set_clause(fields: dict[str, tuple[str, Any]]) -> tuple[str, dict[str, Any]]:
+    """Build an UPDATE ``SET`` fragment + params from ``column -> (param_name, value)``.
+
+    Fields whose value is ``None`` are skipped (the callers' "leave it unchanged" convention), so
+    only the passed fields are written. Clause order follows the dict's insertion order.
+    """
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+    for column, (param, value) in fields.items():
+        if value is None:
+            continue
+        clauses.append(f"{column} = :{param}")
+        params[param] = value
+    return ", ".join(clauses), params
+
+
+def _created_rid(created: list[dict[str, Any]]) -> str | None:
+    """The @rid ArcadeDB returned for a just-created record, or None when absent/malformed.
+
+    Lets the follow-up CREATE EDGE target the new record directly (the :func:`create_node`
+    pattern) instead of re-selecting it by its id property — ``write_log`` runs after every tool
+    call, so this path is hot. Callers keep the SELECT-based statement as a fallback so a backend
+    that returns no rid still links.
+    """
+    rid = str(created[0].get("@rid") or "") if created else ""
+    return rid if _RID_RE.match(rid) else None
+
+
+async def _vector_or_like(
+    db: ArcadeClient,
+    vector_sql: str,
+    vector_params: dict[str, Any],
+    like_fallback: Callable[[], Awaitable[list[dict[str, Any]]]],
+    *,
+    what: str,
+) -> list[dict[str, Any]]:
+    """Run a ``vectorNeighbors`` query, degrading to the LIKE fallback on any error or empty result.
+
+    The shared scaffold of :func:`search_messages`/:func:`search_facts`/:func:`search_documents`:
+    the vector path is best-effort and can never abort the run.
+    """
+    try:
+        hits = await db.query(vector_sql, vector_params)
+    except Exception:  # noqa: BLE001 — semantic search is best-effort; degrade to substring search.
+        logger.warning("vector %s search failed; falling back to LIKE", what, exc_info=True)
+        return await like_fallback()
+    return hits or await like_fallback()
 
 
 async def create_conversation(
@@ -130,12 +180,16 @@ async def append_message(
     if attachments:
         set_clause += ", attachments = :att"
         params["att"] = json.dumps(attachments)
-    await db.command(f"CREATE VERTEX Message SET {set_clause}", params)
+    created = await db.command(f"CREATE VERTEX Message SET {set_clause}", params)
+    rid = _created_rid(created)
+    edge_params: dict[str, Any] = {"cid": conversation_id}
+    if rid is None:
+        edge_params["mid"] = message_id
     await db.command(
         "CREATE EDGE HAS_MESSAGE "
         "FROM (SELECT FROM Conversation WHERE conversation_id = :cid) "
-        "TO (SELECT FROM Message WHERE message_id = :mid)",
-        {"cid": conversation_id, "mid": message_id},
+        f"TO {rid or '(SELECT FROM Message WHERE message_id = :mid)'}",
+        edge_params,
     )
 
 
@@ -299,7 +353,7 @@ async def list_conversations(
         # rows need no backfill. ArcadeDB has no boolean coercion in WHERE, so test both forms.
         where += " AND (archived IS NULL OR archived = false)"
     rows = await db.query(
-        "SELECT conversation_id, title, mode, system_prompt, enabled_skills, "
+        "SELECT conversation_id, title, mode, system_prompt, "
         "swarm_max_parallel, swarm_max_depth, project_id, pinned, archived, started_at "
         f"FROM Conversation WHERE {where} "
         "ORDER BY pinned DESC, started_at DESC LIMIT :limit",
@@ -308,7 +362,6 @@ async def list_conversations(
     for row in rows:
         row["mode"] = row.get("mode") or "regular"
         row["system_prompt"] = row.get("system_prompt") or ""
-        row["enabled_skills"] = _parse_skill_names(row.get("enabled_skills"))
         row["pinned"] = bool(row.get("pinned"))
         row["archived"] = bool(row.get("archived"))
         # project_id and swarm overrides are left as-is (None when unset).
@@ -513,19 +566,14 @@ async def update_project(
     system_prompt: str | None = None,
 ) -> int:
     """Revise a project's title and/or system prompt. Returns rows updated (0 if not this user's)."""
-    set_clauses: list[str] = []
-    params: dict[str, Any] = {"pid": project_id, "uid": user_id}
-    if title is not None:
-        set_clauses.append("title = :title")
-        params["title"] = title
-    if system_prompt is not None:
-        set_clauses.append("system_prompt = :sp")
-        params["sp"] = system_prompt
-    if not set_clauses:
+    set_clause, params = _set_clause(
+        {"title": ("title", title), "system_prompt": ("sp", system_prompt)}
+    )
+    if not set_clause:
         return 0
+    params.update({"pid": project_id, "uid": user_id})
     result = await db.command(
-        "UPDATE Project SET " + ", ".join(set_clauses)
-        + " WHERE project_id = :pid AND user_id = :uid",
+        "UPDATE Project SET " + set_clause + " WHERE project_id = :pid AND user_id = :uid",
         params,
     )
     return _affected(result)
@@ -578,18 +626,14 @@ async def set_conversation_swarm_settings(
     are updated, so one can change without disturbing the other; ``None`` means "leave it / use the
     env default". Needs no DDL — ArcadeDB sets the field on write.
     """
-    set_clauses: list[str] = []
-    params: dict[str, Any] = {"cid": conversation_id}
-    if max_parallel is not None:
-        set_clauses.append("swarm_max_parallel = :mp")
-        params["mp"] = max_parallel
-    if max_depth is not None:
-        set_clauses.append("swarm_max_depth = :md")
-        params["md"] = max_depth
-    if not set_clauses:
+    set_clause, params = _set_clause(
+        {"swarm_max_parallel": ("mp", max_parallel), "swarm_max_depth": ("md", max_depth)}
+    )
+    if not set_clause:
         return
+    params["cid"] = conversation_id
     await db.command(
-        "UPDATE Conversation SET " + ", ".join(set_clauses) + " WHERE conversation_id = :cid",
+        "UPDATE Conversation SET " + set_clause + " WHERE conversation_id = :cid",
         params,
     )
 
@@ -607,47 +651,6 @@ async def get_conversation_swarm_settings(
         "max_parallel": row.get("swarm_max_parallel"),
         "max_depth": row.get("swarm_max_depth"),
     }
-
-
-async def set_conversation_enabled_skills(
-    db: ArcadeClient, conversation_id: str, names: list[str]
-) -> None:
-    """Store the marketplace skills enabled for this conversation (by skill name).
-
-    User-set from the web UI's Configuration card. Stored as a JSON string (ArcadeDB sets the field
-    on write — no DDL). An empty list clears the selection. The agent reads these each turn to know
-    which skills to offer (descriptions injected) and mount into the sandbox.
-    """
-    await db.command(
-        "UPDATE Conversation SET enabled_skills = :sk WHERE conversation_id = :cid",
-        {"sk": json.dumps(list(names)), "cid": conversation_id},
-    )
-
-
-async def get_conversation_enabled_skills(
-    db: ArcadeClient, conversation_id: str
-) -> list[str]:
-    """Return the conversation's enabled skill names, or ``[]`` when unset/unknown."""
-    rows = await db.query(
-        "SELECT enabled_skills FROM Conversation WHERE conversation_id = :cid",
-        {"cid": conversation_id},
-    )
-    return _parse_skill_names(rows[0].get("enabled_skills") if rows else None)
-
-
-def _parse_skill_names(raw: Any) -> list[str]:
-    """Normalize a stored ``enabled_skills`` value (JSON string or native list) to ``list[str]``."""
-    if not raw:
-        return []
-    if isinstance(raw, list):
-        return [str(n) for n in raw]
-    if isinstance(raw, str):
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
-            return []
-        return [str(n) for n in parsed] if isinstance(parsed, list) else []
-    return []
 
 
 async def _search_messages_like(
@@ -677,17 +680,15 @@ async def search_messages(
     """
     if embedding is None:
         return await _search_messages_like(db, user_id, text, limit)
-    try:
-        hits = await db.query(
-            "SELECT content, created_at FROM ("
-            "SELECT expand(vectorNeighbors('Message[embedding]', :qvec, :k))"
-            ") WHERE user_id = :uid LIMIT :limit",
-            {"qvec": embedding, "k": limit, "uid": user_id, "limit": limit},
-        )
-    except Exception:  # noqa: BLE001 — semantic search is best-effort; degrade to substring search.
-        logger.warning("vector message search failed; falling back to LIKE", exc_info=True)
-        return await _search_messages_like(db, user_id, text, limit)
-    return hits or await _search_messages_like(db, user_id, text, limit)
+    return await _vector_or_like(
+        db,
+        "SELECT content, created_at FROM ("
+        "SELECT expand(vectorNeighbors('Message[embedding]', :qvec, :k))"
+        ") WHERE user_id = :uid LIMIT :limit",
+        {"qvec": embedding, "k": limit, "uid": user_id, "limit": limit},
+        lambda: _search_messages_like(db, user_id, text, limit),
+        what="message",
+    )
 
 
 async def append_run_messages(db: ArcadeClient, conversation_id: str, raw: str) -> None:
@@ -700,15 +701,19 @@ async def append_run_messages(db: ArcadeClient, conversation_id: str, raw: str) 
     records serve different consumers and are written side by side.
     """
     run_id = _new_id()
-    await db.command(
+    created = await db.command(
         "CREATE VERTEX RunMessages SET run_id = :rid, conversation_id = :cid, raw = :raw, created_at = :ts",
         {"rid": run_id, "cid": conversation_id, "raw": raw, "ts": _now()},
     )
+    new_rid = _created_rid(created)
+    edge_params: dict[str, Any] = {"cid": conversation_id}
+    if new_rid is None:
+        edge_params["rid"] = run_id
     await db.command(
         "CREATE EDGE HAS_RUN_MESSAGES "
         "FROM (SELECT FROM Conversation WHERE conversation_id = :cid) "
-        "TO (SELECT FROM RunMessages WHERE run_id = :rid)",
-        {"cid": conversation_id, "rid": run_id},
+        f"TO {new_rid or '(SELECT FROM RunMessages WHERE run_id = :rid)'}",
+        edge_params,
     )
 
 
@@ -760,12 +765,16 @@ async def store_fact(
     if embedding is not None:
         set_clause += ", embedding = :emb"
         params["emb"] = embedding
-    await db.command(f"CREATE VERTEX Fact SET {set_clause}", params)
+    created = await db.command(f"CREATE VERTEX Fact SET {set_clause}", params)
+    rid = _created_rid(created)
+    edge_params: dict[str, Any] = {"uid": user_id}
+    if rid is None:
+        edge_params["fid"] = fact_id
     await db.command(
         "CREATE EDGE KNOWS "
         "FROM (SELECT FROM User WHERE user_id = :uid) "
-        "TO (SELECT FROM Fact WHERE fact_id = :fid)",
-        {"uid": user_id, "fid": fact_id},
+        f"TO {rid or '(SELECT FROM Fact WHERE fact_id = :fid)'}",
+        edge_params,
     )
 
 
@@ -818,17 +827,15 @@ async def search_facts(
     """
     if embedding is None:
         return await _search_facts_like(db, user_id, text, limit)
-    try:
-        hits = await db.query(
-            "SELECT fact_id, text, created_at FROM ("
-            "SELECT expand(vectorNeighbors('Fact[embedding]', :qvec, :k))"
-            ") WHERE user_id = :uid LIMIT :limit",
-            {"qvec": embedding, "k": limit, "uid": user_id, "limit": limit},
-        )
-    except Exception:  # noqa: BLE001 — semantic search is best-effort; degrade to substring search.
-        logger.warning("vector fact search failed; falling back to LIKE", exc_info=True)
-        return await _search_facts_like(db, user_id, text, limit)
-    return hits or await _search_facts_like(db, user_id, text, limit)
+    return await _vector_or_like(
+        db,
+        "SELECT fact_id, text, created_at FROM ("
+        "SELECT expand(vectorNeighbors('Fact[embedding]', :qvec, :k))"
+        ") WHERE user_id = :uid LIMIT :limit",
+        {"qvec": embedding, "k": limit, "uid": user_id, "limit": limit},
+        lambda: _search_facts_like(db, user_id, text, limit),
+        what="fact",
+    )
 
 
 async def update_fact(
@@ -846,14 +853,15 @@ async def update_fact(
     so semantic search stays consistent with the revised text. When ``important`` is not ``None``,
     the fact's inclusion flag is updated as well.
     """
-    set_clause = "text = :text, updated_at = :ts"
-    params: dict[str, Any] = {"text": text, "ts": _now(), "fid": fact_id, "uid": user_id}
-    if embedding is not None:
-        set_clause += ", embedding = :emb"
-        params["emb"] = embedding
-    if important is not None:
-        set_clause += ", important = :imp"
-        params["imp"] = important
+    set_clause, params = _set_clause(
+        {
+            "text": ("text", text),
+            "updated_at": ("ts", _now()),
+            "embedding": ("emb", embedding),
+            "important": ("imp", important),
+        }
+    )
+    params.update({"fid": fact_id, "uid": user_id})
     result = await db.command(
         f"UPDATE Fact SET {set_clause} WHERE fact_id = :fid AND user_id = :uid",
         params,
@@ -967,20 +975,25 @@ async def create_document(
     if embedding is not None:
         set_clause += ", embedding = :emb"
         params["emb"] = embedding
-    await db.command("CREATE VERTEX " + _checked_doc_type(vertex_type) + " SET " + set_clause, params)
+    created = await db.command(
+        "CREATE VERTEX " + _checked_doc_type(vertex_type) + " SET " + set_clause, params
+    )
     # Anchor the HAS_DOCUMENT edge to the most specific owner that exists.
     if conversation_id is not None:
         anchor = "SELECT FROM Conversation WHERE conversation_id = :aid"
-        params_edge = {"aid": conversation_id, "did": document_id}
+        params_edge = {"aid": conversation_id}
     elif project_id is not None:
         anchor = "SELECT FROM Project WHERE project_id = :aid"
-        params_edge = {"aid": project_id, "did": document_id}
+        params_edge = {"aid": project_id}
     else:
         anchor = "SELECT FROM User WHERE user_id = :aid"
-        params_edge = {"aid": user_id, "did": document_id}
+        params_edge = {"aid": user_id}
+    rid = _created_rid(created)
+    if rid is None:
+        params_edge["did"] = document_id
     await db.command(
         f"CREATE EDGE HAS_DOCUMENT FROM ({anchor}) "
-        "TO (SELECT FROM Document WHERE document_id = :did)",
+        f"TO {rid or '(SELECT FROM Document WHERE document_id = :did)'}",
         params_edge,
     )
     return document_id
@@ -998,16 +1011,12 @@ async def update_document(
     Returns the number of documents updated (0 if no such document for this user). Scoped by
     ``user_id`` and matched on the indexed ``document_id``. Pass only the fields to change.
     """
-    set_clauses = ["updated_at = :ts"]
-    params: dict[str, Any] = {"ts": _now(), "did": document_id, "uid": user_id}
-    if title is not None:
-        set_clauses.append("title = :title")
-        params["title"] = title
-    if content is not None:
-        set_clauses.append("content = :content")
-        params["content"] = content
+    set_clause, params = _set_clause(
+        {"updated_at": ("ts", _now()), "title": ("title", title), "content": ("content", content)}
+    )
+    params.update({"did": document_id, "uid": user_id})
     result = await db.command(
-        "UPDATE Document SET " + ", ".join(set_clauses) + " WHERE document_id = :did AND user_id = :uid",
+        "UPDATE Document SET " + set_clause + " WHERE document_id = :did AND user_id = :uid",
         params,
     )
     return _affected(result)
@@ -1133,17 +1142,15 @@ async def search_documents(
 
     if embedding is None:
         return await _search_documents_like(db, user_id, text, limit, scope, scope_params)
-    try:
-        hits = await db.query(
-            "SELECT document_id, title, content, project_id, is_global FROM ("
-            "SELECT expand(vectorNeighbors('Document[embedding]', :qvec, :k))"
-            f") WHERE user_id = :uid AND ({scope}) LIMIT :limit",
-            {"qvec": embedding, "k": limit, "uid": user_id, "limit": limit, **scope_params},
-        )
-    except Exception:  # noqa: BLE001 — semantic search is best-effort; degrade to substring search.
-        logger.warning("vector document search failed; falling back to LIKE", exc_info=True)
-        return await _search_documents_like(db, user_id, text, limit, scope, scope_params)
-    return hits or await _search_documents_like(db, user_id, text, limit, scope, scope_params)
+    return await _vector_or_like(
+        db,
+        "SELECT document_id, title, content, project_id, is_global FROM ("
+        "SELECT expand(vectorNeighbors('Document[embedding]', :qvec, :k))"
+        f") WHERE user_id = :uid AND ({scope}) LIMIT :limit",
+        {"qvec": embedding, "k": limit, "uid": user_id, "limit": limit, **scope_params},
+        lambda: _search_documents_like(db, user_id, text, limit, scope, scope_params),
+        what="document",
+    )
 
 
 async def delete_document(db: ArcadeClient, user_id: str, document_id: str) -> int:
@@ -1197,19 +1204,16 @@ async def upsert_kb_page(
         raise ValueError(f"unknown KB page type {page_type!r}")
     existing = await get_kb_page_by_title(db, user_id, project_id, title)
     if existing and existing.get("document_id"):
-        set_clauses = ["content = :content", "updated_at = :ts"]
-        params: dict[str, Any] = {
-            "content": content,
-            "ts": _now(),
-            "did": existing["document_id"],
-            "uid": user_id,
-        }
-        if embedding is not None:
-            set_clauses.append("embedding = :emb")
-            params["emb"] = embedding
+        set_clause, params = _set_clause(
+            {
+                "content": ("content", content),
+                "updated_at": ("ts", _now()),
+                "embedding": ("emb", embedding),
+            }
+        )
+        params.update({"did": existing["document_id"], "uid": user_id})
         await db.command(
-            "UPDATE Document SET " + ", ".join(set_clauses)
-            + " WHERE document_id = :did AND user_id = :uid",
+            "UPDATE Document SET " + set_clause + " WHERE document_id = :did AND user_id = :uid",
             params,
         )
         return str(existing["document_id"])
@@ -1314,14 +1318,12 @@ async def set_project_kb_status(
 ) -> int:
     """Set a project's KB compilation status ('idle'/'compiling'/'error'), and optionally stamp the
     last successful build time. User-scoped; returns rows updated (0 if not this user's)."""
-    set_clauses = ["kb_status = :st"]
-    params: dict[str, Any] = {"st": status, "pid": project_id, "uid": user_id}
-    if compiled_at is not None:
-        set_clauses.append("kb_compiled_at = :ca")
-        params["ca"] = compiled_at
+    set_clause, params = _set_clause(
+        {"kb_status": ("st", status), "kb_compiled_at": ("ca", compiled_at)}
+    )
+    params.update({"pid": project_id, "uid": user_id})
     result = await db.command(
-        "UPDATE Project SET " + ", ".join(set_clauses)
-        + " WHERE project_id = :pid AND user_id = :uid",
+        "UPDATE Project SET " + set_clause + " WHERE project_id = :pid AND user_id = :uid",
         params,
     )
     return _affected(result)
@@ -1441,25 +1443,19 @@ async def update_agent_spec(
     stored reports refer to the agent). ``recipients`` rewires this agent's outgoing edges in the
     communication chart; ``skills`` replaces the marketplace skills it is granted.
     """
-    set_clauses = ["updated_at = :ts"]
-    params: dict[str, Any] = {"ts": _now(), "aid": agent_id, "uid": user_id}
-    if role is not None:
-        set_clauses.append("role = :role")
-        params["role"] = role
-    if instructions is not None:
-        set_clauses.append("instructions = :instructions")
-        params["instructions"] = instructions
-    if tools is not None:
-        set_clauses.append("tools = :tools")
-        params["tools"] = tools
-    if recipients is not None:
-        set_clauses.append("recipients = :recipients")
-        params["recipients"] = list(recipients)
-    if skills is not None:
-        set_clauses.append("skills = :skills")
-        params["skills"] = list(skills)
+    set_clause, params = _set_clause(
+        {
+            "updated_at": ("ts", _now()),
+            "role": ("role", role),
+            "instructions": ("instructions", instructions),
+            "tools": ("tools", tools),
+            "recipients": ("recipients", None if recipients is None else list(recipients)),
+            "skills": ("skills", None if skills is None else list(skills)),
+        }
+    )
+    params.update({"aid": agent_id, "uid": user_id})
     result = await db.command(
-        "UPDATE AgentSpec SET " + ", ".join(set_clauses) + " WHERE agent_id = :aid AND user_id = :uid",
+        "UPDATE AgentSpec SET " + set_clause + " WHERE agent_id = :aid AND user_id = :uid",
         params,
     )
     return _affected(result)
@@ -1603,7 +1599,13 @@ async def delete_skill(db: ArcadeClient, user_id: str, ref: str) -> int:
 
 
 async def vertex_type_exists(db: ArcadeClient, type_name: str) -> bool:
-    """True if a type named ``type_name`` already exists in this database's schema."""
+    """True if a type named ``type_name`` already exists in this database's schema.
+
+    Type names are unique across the schema, so this answers True for *edge* types too (see
+    :func:`create_edge_type`) — it is "does any type of this name exist", not "is it a vertex".
+    Deliberately not built on :func:`type_category`: a row must count even when its ``type``
+    discriminator is absent.
+    """
     rows = await db.query("SELECT FROM schema:types")
     return any(r.get("name") == type_name for r in rows)
 
@@ -1972,7 +1974,7 @@ async def write_log(
     """Write a LogEntry (tool call, error, lifecycle event) and link it to the conversation."""
     log_id = _new_id()
     payload_str = json.dumps(payload, default=str) if payload is not None else None
-    await db.command(
+    created = await db.command(
         "CREATE VERTEX LogEntry SET log_id = :lid, conversation_id = :cid, "
         "level = :level, event = :event, payload = :payload, created_at = :ts",
         {
@@ -1984,9 +1986,13 @@ async def write_log(
             "ts": _now(),
         },
     )
+    rid = _created_rid(created)
+    edge_params: dict[str, Any] = {"cid": conversation_id}
+    if rid is None:
+        edge_params["lid"] = log_id
     await db.command(
         "CREATE EDGE LOGGED "
         "FROM (SELECT FROM Conversation WHERE conversation_id = :cid) "
-        "TO (SELECT FROM LogEntry WHERE log_id = :lid)",
-        {"cid": conversation_id, "lid": log_id},
+        f"TO {rid or '(SELECT FROM LogEntry WHERE log_id = :lid)'}",
+        edge_params,
     )

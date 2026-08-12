@@ -60,16 +60,6 @@ KNOWN_GPUS: dict[str, int] = {
 }
 
 
-def vram_for_name(name: str) -> int | None:
-    """VRAM (MB) for a known GPU name, or ``None``. Substring match, longest key first (so
-    "rtx 3090 ti" wins over "rtx 3090")."""
-    lowered = (name or "").lower()
-    for key in sorted(KNOWN_GPUS, key=len, reverse=True):
-        if key in lowered:
-            return KNOWN_GPUS[key]
-    return None
-
-
 @dataclass
 class HardwareProfile:
     """A description of the machine that will run llama-server (the recommendation target)."""
@@ -114,6 +104,26 @@ def iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def parse_nvidia_smi_csv(text: str) -> list[GpuInfo]:
+    """Parse ``nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits`` output.
+
+    One :class:`GpuInfo` per well-formed ``name, memory`` line; blank/malformed lines are skipped.
+    Shared with :func:`backend.models.llama_runtime.detect_nvidia_via_docker`, which runs the same
+    query inside the llama-server container.
+    """
+    gpus: list[GpuInfo] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name, _, mem = line.rpartition(",")
+        try:
+            gpus.append(GpuInfo(name=name.strip(), vram_mb=int(float(mem.strip()))))
+        except ValueError:
+            continue
+    return gpus
+
+
 async def detect_nvidia() -> list[GpuInfo]:
     """Best-effort list of NVIDIA GPUs via ``nvidia-smi``; ``[]`` when it's absent/fails.
 
@@ -138,17 +148,7 @@ async def detect_nvidia() -> list[GpuInfo]:
         return []
     if proc.returncode != 0:
         return []
-    gpus: list[GpuInfo] = []
-    for line in stdout.decode("utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        name, _, mem = line.rpartition(",")
-        try:
-            gpus.append(GpuInfo(name=name.strip(), vram_mb=int(float(mem.strip()))))
-        except ValueError:
-            continue
-    return gpus
+    return parse_nvidia_smi_csv(stdout.decode("utf-8", errors="replace"))
 
 
 def detect_system() -> tuple[int, int]:
@@ -215,7 +215,7 @@ __all__ = [
     "GpuInfo",
     "HardwareProfile",
     "KNOWN_GPUS",
-    "vram_for_name",
+    "parse_nvidia_smi_csv",
     "detect_nvidia",
     "detect_system",
     "auto_profile",

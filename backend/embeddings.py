@@ -23,12 +23,13 @@ Configuration (all via env, with ``.env`` loaded):
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 
 import httpx
 from dotenv import load_dotenv
+
+from backend.http_retry import request_with_retry
 
 load_dotenv()
 
@@ -124,33 +125,17 @@ class Embedder:
             self._client = httpx.AsyncClient(timeout=self._timeout, headers=headers)
         return self._client
 
-    def _backoff(self, attempt: int) -> float:
-        return min(self.retry_base_delay * (2 ** attempt), self.retry_max_delay)
-
     async def _post(self, path: str, body: dict[str, object]) -> httpx.Response:
         """POST ``body`` to ``{base_url}{path}``, retrying transient failures with capped backoff."""
         client = self._ensure_client()
         url = f"{self.base_url}{path}"
-        last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                resp = await client.post(url, json=body)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    await asyncio.sleep(self._backoff(attempt))
-                    continue
-                break
-            if resp.status_code >= 500 and attempt < self.max_retries:
-                last_exc = httpx.HTTPStatusError(
-                    f"{resp.status_code} from {url}", request=resp.request, response=resp
-                )
-                await asyncio.sleep(self._backoff(attempt))
-                continue
-            resp.raise_for_status()
-            return resp
-        assert last_exc is not None
-        raise last_exc
+        # No logger: this client has always retried silently (embed() logs the final failure).
+        return await request_with_retry(
+            lambda: client.post(url, json=body),
+            max_retries=self.max_retries,
+            base_delay=self.retry_base_delay,
+            max_delay=self.retry_max_delay,
+        )
 
     async def embed(self, text: str) -> list[float] | None:
         """Embed ``text`` into a vector, or return ``None`` if disabled or on any failure.

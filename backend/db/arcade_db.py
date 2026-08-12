@@ -12,7 +12,6 @@ with the docker-compose defaults baked in, so a fresh checkout works out of the 
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import os
@@ -23,6 +22,7 @@ import httpx
 from dotenv import load_dotenv
 
 from backend.embeddings import embedding_dimension
+from backend.http_retry import request_with_retry
 
 load_dotenv()
 
@@ -117,10 +117,6 @@ class ArcadeClient:
         # ArcadeDB returns {"result": [...]} for both command and query.
         return resp.json().get("result", [])
 
-    def _backoff(self, attempt: int) -> float:
-        """Exponential backoff for ``attempt`` (0-based), capped at ``retry_max_delay``."""
-        return min(self.retry_base_delay * (2 ** attempt), self.retry_max_delay)
-
     async def _request_with_retry(self, path: str, body: dict[str, Any]) -> httpx.Response:
         """POST ``body`` to ``path``, retrying transient failures with capped exponential backoff.
 
@@ -128,40 +124,19 @@ class ArcadeClient:
         or a connection/read transport error. Every other HTTP status is raised immediately. Each
         retry and the final give-up are logged so overload is visible instead of silent.
         """
-        last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                resp = await self._client.post(path, json=body)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    logger.warning(
-                        "ArcadeDB transport error on %s (attempt %d/%d): %s; retrying",
-                        path, attempt + 1, self.max_retries + 1, exc,
-                    )
-                    await asyncio.sleep(self._backoff(attempt))
-                    continue
-                break
-
-            if resp.status_code != 503:
-                resp.raise_for_status()
-                return resp
-            last_exc = httpx.HTTPStatusError(
-                f"503 Service Unavailable for {path}", request=resp.request, response=resp
-            )
-            if attempt < self.max_retries:
-                logger.warning(
-                    "ArcadeDB 503 on %s (attempt %d/%d); retrying",
-                    path, attempt + 1, self.max_retries + 1,
-                )
-                await asyncio.sleep(self._backoff(attempt))
-
-        assert last_exc is not None  # loop ran at least once
-        logger.error(
-            "ArcadeDB request to %s failed after %d attempt(s): %s",
-            path, self.max_retries + 1, last_exc,
+        return await request_with_retry(
+            lambda: self._client.post(path, json=body),
+            max_retries=self.max_retries,
+            base_delay=self.retry_base_delay,
+            max_delay=self.retry_max_delay,
+            retryable_status=lambda status: status == 503,
+            logger=logger,
+            label="ArcadeDB",
+            target=path,
+            log_status_retries=True,
+            log_give_up=True,
+            status_error_message=f"503 Service Unavailable for {path}",
         )
-        raise last_exc
 
     async def _server_command(self, command: str) -> dict[str, Any]:
         """Run a server-level command (``create database``, ``drop database``, ...).

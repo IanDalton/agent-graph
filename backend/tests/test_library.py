@@ -55,3 +55,17 @@ def test_empty_dir_tolerant(tmp_path) -> None:
 
 def test_model_label() -> None:
     assert lib.model_label("Qwen3-8B-Q4_K_M.gguf") == "local/Qwen3-8B-Q4_K_M"
+
+
+def test_chat_template_for(tmp_path) -> None:
+    # No sidecar → "".
+    assert lib.chat_template_for("m.gguf", base=tmp_path) == ""
+    # Sidecar present → its path; the GGUF itself is never treated as a model entry change.
+    sidecar = tmp_path / "m.chat_template.jinja"
+    sidecar.write_text("{{ '' }}", "utf-8")
+    assert lib.chat_template_for("m.gguf", base=tmp_path) == str(sidecar)
+    assert lib.chat_template_path_for("m.gguf", base=tmp_path) == sidecar
+    # A .jinja sidecar is not surfaced as an installed model.
+    (tmp_path / "m.gguf").write_bytes(b"x")
+    models = lib.scan_models_dir(base=tmp_path)
+    assert [m["filename"] for m in models] == ["m.gguf"]

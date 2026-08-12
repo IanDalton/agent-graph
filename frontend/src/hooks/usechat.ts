@@ -72,6 +72,25 @@ type Action =
   | { kind: "stopped" }
   | { kind: "event"; event: StreamEvent };
 
+/** Coalesce a streamed delta into the message's trailing step when it has the same kind AND
+ *  producer (so concurrent swarm agents' runs stay in separate blocks); otherwise open a new
+ *  step. Renders the chronological `thinking → tool → thinking` interleave faithfully. */
+function appendDelta(
+  m: ChatMessage,
+  kind: "thinking" | "text" | "agent_text",
+  delta: string,
+  agent: AgentRef | undefined
+): ChatMessage {
+  const steps = m.steps ?? [];
+  const last = steps[steps.length - 1];
+  if (last && last.kind === kind && sameInstance(last.agent, agent)) {
+    const next = steps.slice();
+    next[next.length - 1] = { ...last, text: last.text + delta };
+    return { ...m, steps: next };
+  }
+  return { ...m, steps: [...steps, { id: newId(), kind, text: delta, agent }] };
+}
+
 /** Apply an update to the in-flight (last) assistant message. */
 function patchLast(
   messages: ChatMessage[],
@@ -112,26 +131,8 @@ function reducer(state: ChatMessage[], action: Action): ChatMessage[] {
     case "event": {
       const ev = action.event;
       switch (ev.type) {
-        case "thinking": {
-          // Coalesce into the trailing thinking step OF THE SAME AGENT; if the last step is a
-          // tool, belongs to a different agent, or there are none, open a new thinking step —
-          // this renders the chronological `thinking → tool → thinking` interleave and keeps
-          // concurrent swarm agents' reasoning in separate (coloured) blocks.
-          const agent = tagOf(ev);
-          return patchLast(state, (m) => {
-            const steps = m.steps ?? [];
-            const last = steps[steps.length - 1];
-            if (last && last.kind === "thinking" && sameInstance(last.agent, agent)) {
-              const next = steps.slice();
-              next[next.length - 1] = { ...last, text: last.text + ev.delta };
-              return { ...m, steps: next };
-            }
-            return {
-              ...m,
-              steps: [...steps, { id: newId(), kind: "thinking", text: ev.delta, agent }],
-            };
-          });
-        }
+        case "thinking":
+          return patchLast(state, (m) => appendDelta(m, "thinking", ev.delta, tagOf(ev)));
         case "text": {
           // Orchestrator text (untagged) is the agent's own answer — interleaved into the chain as
           // a `text` step (coalesced like thinking, so `text → tool → text` renders chronologically)
@@ -140,35 +141,12 @@ function reducer(state: ChatMessage[], action: Action): ChatMessage[] {
           // bubble, never the final answer.
           const agent = tagOf(ev);
           if (!agent) {
-            return patchLast(state, (m) => {
-              const steps = m.steps ?? [];
-              const last = steps[steps.length - 1];
-              const content = m.content + ev.delta;
-              if (last && last.kind === "text" && sameInstance(last.agent, agent)) {
-                const next = steps.slice();
-                next[next.length - 1] = { ...last, text: last.text + ev.delta };
-                return { ...m, content, steps: next };
-              }
-              return {
-                ...m,
-                content,
-                steps: [...steps, { id: newId(), kind: "text", text: ev.delta, agent }],
-              };
-            });
+            return patchLast(state, (m) => ({
+              ...appendDelta(m, "text", ev.delta, agent),
+              content: m.content + ev.delta,
+            }));
           }
-          return patchLast(state, (m) => {
-            const steps = m.steps ?? [];
-            const last = steps[steps.length - 1];
-            if (last && last.kind === "agent_text" && sameInstance(last.agent, agent)) {
-              const next = steps.slice();
-              next[next.length - 1] = { ...last, text: last.text + ev.delta };
-              return { ...m, steps: next };
-            }
-            return {
-              ...m,
-              steps: [...steps, { id: newId(), kind: "agent_text", text: ev.delta, agent }],
-            };
-          });
+          return patchLast(state, (m) => appendDelta(m, "agent_text", ev.delta, agent));
         }
         case "tool_call":
           return patchLast(state, (m) => ({

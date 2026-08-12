@@ -179,7 +179,7 @@ def test_schedule_debounce_coalesces(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two uploads in quick succession schedule one compile (the second cancels the first's wait)."""
     calls: list[tuple[str, str]] = []
 
-    async def _fake_run(user_id, project_id, _factory, _full):  # noqa: ANN001
+    async def _fake_run(user_id, project_id, _factory):  # noqa: ANN001
         calls.append((user_id, project_id))
 
     monkeypatch.setattr(kb_compiler, "_run_compile", _fake_run)

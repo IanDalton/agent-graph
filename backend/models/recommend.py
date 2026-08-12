@@ -30,6 +30,8 @@ _GIB = 1024 ** 3
 # KV-cache bytes per stored element by cache type (approximate). f16 is exact; the quantized types
 # carry a small per-block scale overhead we round off.
 _KV_BYTES = {"f16": 2.0, "q8_0": 1.0, "q4_0": 0.5}
+# The supported KV-cache type names (public, e.g. for the API/config surface).
+KV_CACHE_TYPES = tuple(_KV_BYTES)
 
 # VRAM safety margin held back when deciding what fits (CUDA context + headroom). Scales with the
 # card, so it is a *fit budget* only — never added to the reported estimate (which must reflect the
@@ -268,25 +270,10 @@ def recommend(
     )
 
 
-def launch_argv(
-    model_path: str,
-    rec: Recommendation,
-    *,
-    host: str = "0.0.0.0",
-    port: int = 8080,
-    alias: str = "",
-    api_key: str = "",
-) -> list[str]:
-    """The ``llama-server`` argv for ``rec`` as a raw (un-shell-quoted) token list.
-
-    This is the structured form :func:`launch_command` renders for display AND the form the model
-    manager feeds (minus the leading ``llama-server`` token) to ``docker create`` when auto-loading a
-    model — the server-cuda image's entrypoint *is* ``llama-server``, so the container command is the
-    flags only.
-    """
+def _common_flags(rec: Recommendation) -> list[str]:
+    """The ``llama-server`` flags derived from a :class:`Recommendation`, shared by every launch
+    variant (:func:`launch_argv` and :func:`launch_command_hf`) so a new flag is added once."""
     parts = [
-        "llama-server",
-        "-m", model_path,
         "-c", str(rec.context_length),
         "-ngl", str(rec.n_gpu_layers),
         "-ctk", rec.kv_cache_type,
@@ -297,6 +284,34 @@ def launch_argv(
     ]
     if rec.flash_attn:
         parts += ["--flash-attn", "on"]
+    return parts
+
+
+def launch_argv(
+    model_path: str,
+    rec: Recommendation,
+    *,
+    host: str = "0.0.0.0",
+    port: int = 8080,
+    alias: str = "",
+    api_key: str = "",
+    chat_template_path: str = "",
+) -> list[str]:
+    """The ``llama-server`` argv for ``rec`` as a raw (un-shell-quoted) token list.
+
+    This is the structured form :func:`launch_command` renders for display AND the form the model
+    manager feeds (minus the leading ``llama-server`` token) to ``docker create`` when auto-loading a
+    model — the server-cuda image's entrypoint *is* ``llama-server``, so the container command is the
+    flags only.
+
+    ``chat_template_path``, when set, overrides the GGUF's embedded chat template with a sidecar Jinja
+    file (``--jinja --chat-template-file``). This rescues models whose embedded template breaks
+    llama.cpp's automatic tool-call parser generation (see
+    :func:`backend.models.library.chat_template_for`).
+    """
+    parts = ["llama-server", "-m", model_path, *_common_flags(rec)]
+    if chat_template_path:
+        parts += ["--jinja", "--chat-template-file", chat_template_path]
     parts += ["--host", host, "--port", str(port)]
     if alias:
         parts += ["--alias", alias]
@@ -313,9 +328,13 @@ def launch_command(
     port: int = 8080,
     alias: str = "",
     api_key: str = "",
+    chat_template_path: str = "",
 ) -> str:
     """Build the exact ``llama-server`` command for ``rec`` (the user runs this on the GPU machine)."""
-    argv = launch_argv(model_path, rec, host=host, port=port, alias=alias, api_key=api_key)
+    argv = launch_argv(
+        model_path, rec, host=host, port=port, alias=alias, api_key=api_key,
+        chat_template_path=chat_template_path,
+    )
     return " ".join(shlex.quote(p) for p in argv)
 
 
@@ -330,19 +349,7 @@ def launch_command_hf(
 ) -> str:
     """A ``-hf`` variant: llama-server downloads the GGUF itself (handy for a remote server)."""
     target = f"{repo_id}:{quant}" if quant else repo_id
-    parts = [
-        "llama-server",
-        "-hf", shlex.quote(target),
-        "-c", str(rec.context_length),
-        "-ngl", str(rec.n_gpu_layers),
-        "-ctk", rec.kv_cache_type,
-        "-ctv", rec.kv_cache_type,
-        "-b", str(rec.batch_size),
-        "-ub", str(rec.ubatch_size),
-        "-t", str(rec.threads),
-    ]
-    if rec.flash_attn:
-        parts += ["--flash-attn", "on"]
+    parts = ["llama-server", "-hf", shlex.quote(target), *_common_flags(rec)]
     parts += ["--host", host, "--port", str(port)]
     if api_key:
         parts += ["--api-key", shlex.quote(api_key)]
@@ -352,6 +359,7 @@ def launch_command_hf(
 __all__ = [
     "Recommendation",
     "recommend",
+    "KV_CACHE_TYPES",
     "kv_cache_bytes",
     "launch_argv",
     "launch_command",

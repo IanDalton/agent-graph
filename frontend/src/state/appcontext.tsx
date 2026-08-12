@@ -68,6 +68,8 @@ interface AppState {
   userId: string;
   conversations: Conversation[];
   activeId: string | null;
+  /** The active conversation's row, or null when none is selected/loaded. */
+  activeConversation: Conversation | null;
   /** The project a new chat will be created into (set by selecting a project or a chat in one).
    *  null ⇒ new chats are ungrouped. */
   activeProjectId: string | null;
@@ -106,8 +108,6 @@ interface AppState {
     id: string,
     patch: { swarm_max_parallel?: number; swarm_max_depth?: number }
   ) => Promise<void>;
-  /** Set the marketplace skills enabled for a conversation; persists, takes effect next turn. */
-  setConversationSkills: (id: string, names: string[]) => Promise<void>;
   /** Move a conversation into a project (id) or out of one (null = ungrouped). */
   setConversationProject: (id: string, projectId: string | null) => Promise<void>;
   /** Pin/unpin a conversation (pinned float to the top of their group). */
@@ -133,12 +133,6 @@ interface AppState {
   deleteProject: (id: string) => Promise<void>;
   /** The user's account-wide skill library (synced + authored). Active in every regular/research chat. */
   skills: SkillInfo[];
-  /** True while a marketplace sync is in flight (drives the Sync button's spinner). */
-  syncingSkills: boolean;
-  /** Re-fetch the library. */
-  refreshSkills: () => Promise<void>;
-  /** Sync ALL marketplace skills into the library, then refresh. */
-  syncSkills: () => Promise<void>;
   /** The live marketplace catalog (name + description + installed) shown in the dialog. */
   catalog: CatalogSkill[];
   /** True while the catalog is being fetched from GitHub. */
@@ -169,10 +163,8 @@ interface AppState {
   // --- Local model manager (llama.cpp) ---------------------------------------------------
   /** The downloaded local GGUF models (Library tab + composer picker). */
   localModels: LocalModel[];
-  refreshModels: () => Promise<void>;
   /** The editable hardware profile (the recommendation source of truth); null until loaded. */
   hardware: HardwareProfile | null;
-  refreshHardware: () => Promise<void>;
   /** Persist the user-entered hardware profile (source = "manual"). */
   saveHardware: (profile: {
     gpus: { name: string; vram_mb: number }[];
@@ -189,8 +181,6 @@ interface AppState {
   downloads: Record<string, DownloadProgress>;
   /** Start (or re-surface) a GGUF download; progress flows into `downloads` + refreshes the library. */
   startDownload: (repoId: string, file: HfFile) => void;
-  /** Repopulate in-progress downloads from the backend and re-attach their streams (after a refresh). */
-  refreshDownloads: () => Promise<void>;
   /** Delete a downloaded GGUF, then refresh the library. */
   deleteModel: (filename: string) => Promise<void>;
   /** The filename currently being loaded onto the llama-server (drives the per-card spinner), or null. */
@@ -213,7 +203,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [featuredDoc, setFeaturedDoc] = useState<FeaturedDoc | null>(null);
   const [swarmFlow, setSwarmFlow] = useState<SwarmFlowState | null>(null);
   const [skills, setSkills] = useState<SkillInfo[]>([]);
-  const [syncingSkills, setSyncingSkills] = useState(false);
   const [catalog, setCatalog] = useState<CatalogSkill[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [agents, setAgents] = useState<AgentSpec[]>([]);
@@ -322,133 +311,134 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setActiveProjectId(id);
   }, []);
 
-  const setConversationMode = useCallback(async (id: string, mode: Mode) => {
-    // Optimistically flip the local row so the sidebar icon and the Canvas renderer switch
-    // immediately; the next turn re-reads the persisted mode from the server.
-    setConversations((prev) =>
-      prev.map((c) => (c.conversation_id === id ? { ...c, mode } : c))
-    );
-    try {
-      await api.updateConversation(id, USER_ID, { mode });
-    } catch (err) {
-      console.error("failed to update conversation mode", err);
-      // Re-sync from the server so a failed switch doesn't leave a stale local mode.
-      refreshConversations().catch(() => {});
-    }
-  }, [refreshConversations]);
-
-  const setConversationSystemPrompt = useCallback(async (id: string, prompt: string) => {
-    // Optimistically store the prompt on the local row; it takes effect on the next turn.
-    setConversations((prev) =>
-      prev.map((c) => (c.conversation_id === id ? { ...c, system_prompt: prompt } : c))
-    );
-    try {
-      await api.updateConversation(id, USER_ID, { system_prompt: prompt });
-    } catch (err) {
-      console.error("failed to update conversation system prompt", err);
-      refreshConversations().catch(() => {});
-    }
-  }, [refreshConversations]);
-
-  const setConversationSwarmSettings = useCallback(
-    async (id: string, patch: { swarm_max_parallel?: number; swarm_max_depth?: number }) => {
-      // Optimistically merge the bounds onto the local row; they take effect on the next turn.
-      setConversations((prev) =>
-        prev.map((c) => (c.conversation_id === id ? { ...c, ...patch } : c))
-      );
+  /** Shared optimistic-update shape: apply the local patch immediately, run the api call, and on
+   *  failure log it and re-sync from the server (so a failed write never leaves stale local state). */
+  const optimistic = useCallback(
+    async (
+      apply: () => void,
+      call: () => Promise<unknown>,
+      label: string,
+      refresh: () => Promise<unknown>
+    ) => {
+      apply();
       try {
-        await api.updateConversation(id, USER_ID, patch);
+        await call();
       } catch (err) {
-        console.error("failed to update conversation swarm settings", err);
-        refreshConversations().catch(() => {});
+        console.error(label, err);
+        refresh().catch(() => {});
       }
     },
-    [refreshConversations]
+    []
   );
 
-  const setConversationSkills = useCallback(
-    async (id: string, names: string[]) => {
-      // Optimistically store the selection on the local row; it takes effect on the next turn.
-      setConversations((prev) =>
-        prev.map((c) => (c.conversation_id === id ? { ...c, enabled_skills: names } : c))
-      );
-      try {
-        await api.updateConversation(id, USER_ID, { enabled_skills: names });
-      } catch (err) {
-        console.error("failed to update conversation skills", err);
-        refreshConversations().catch(() => {});
-      }
-    },
-    [refreshConversations]
+  /** Optimistically merge a patch onto one local conversation row. */
+  const patchConversationRow = useCallback((id: string, patch: Partial<Conversation>) => {
+    setConversations((prev) =>
+      prev.map((c) => (c.conversation_id === id ? { ...c, ...patch } : c))
+    );
+  }, []);
+
+  // Optimistically flip the local row so the sidebar icon and the Canvas renderer switch
+  // immediately; the next turn re-reads the persisted mode from the server.
+  const setConversationMode = useCallback(
+    (id: string, mode: Mode) =>
+      optimistic(
+        () => patchConversationRow(id, { mode }),
+        () => api.updateConversation(id, USER_ID, { mode }),
+        "failed to update conversation mode",
+        refreshConversations
+      ),
+    [optimistic, patchConversationRow, refreshConversations]
+  );
+
+  // Optimistically store the prompt on the local row; it takes effect on the next turn.
+  const setConversationSystemPrompt = useCallback(
+    (id: string, prompt: string) =>
+      optimistic(
+        () => patchConversationRow(id, { system_prompt: prompt }),
+        () => api.updateConversation(id, USER_ID, { system_prompt: prompt }),
+        "failed to update conversation system prompt",
+        refreshConversations
+      ),
+    [optimistic, patchConversationRow, refreshConversations]
+  );
+
+  // Optimistically merge the bounds onto the local row; they take effect on the next turn.
+  const setConversationSwarmSettings = useCallback(
+    (id: string, patch: { swarm_max_parallel?: number; swarm_max_depth?: number }) =>
+      optimistic(
+        () => patchConversationRow(id, patch),
+        () => api.updateConversation(id, USER_ID, patch),
+        "failed to update conversation swarm settings",
+        refreshConversations
+      ),
+    [optimistic, patchConversationRow, refreshConversations]
   );
 
   const setConversationProject = useCallback(
-    async (id: string, projectId: string | null) => {
-      setConversations((prev) =>
-        prev.map((c) => (c.conversation_id === id ? { ...c, project_id: projectId } : c))
-      );
-      // If the moved chat is the active one, follow it so "New Chat" lands in its new project.
-      setActiveProjectId((prev) => (id === activeId ? projectId : prev));
-      try {
-        await api.updateConversation(id, USER_ID, { project_id: projectId });
-      } catch (err) {
-        console.error("failed to move conversation", err);
-        refreshConversations().catch(() => {});
-      }
-    },
-    [activeId, refreshConversations]
+    (id: string, projectId: string | null) =>
+      optimistic(
+        () => {
+          patchConversationRow(id, { project_id: projectId });
+          // If the moved chat is the active one, follow it so "New Chat" lands in its new project.
+          setActiveProjectId((prev) => (id === activeId ? projectId : prev));
+        },
+        () => api.updateConversation(id, USER_ID, { project_id: projectId }),
+        "failed to move conversation",
+        refreshConversations
+      ),
+    [activeId, optimistic, patchConversationRow, refreshConversations]
   );
 
   const setConversationPinned = useCallback(
-    async (id: string, pinned: boolean) => {
-      setConversations((prev) => {
-        const next = prev.map((c) =>
-          c.conversation_id === id ? { ...c, pinned } : c
-        );
-        // Keep pinned-first ordering locally so the row jumps to the top immediately.
-        return [...next].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
-      });
-      try {
-        await api.updateConversation(id, USER_ID, { pinned });
-      } catch (err) {
-        console.error("failed to pin conversation", err);
-        refreshConversations().catch(() => {});
-      }
-    },
-    [refreshConversations]
+    (id: string, pinned: boolean) =>
+      optimistic(
+        () =>
+          setConversations((prev) => {
+            const next = prev.map((c) =>
+              c.conversation_id === id ? { ...c, pinned } : c
+            );
+            // Keep pinned-first ordering locally so the row jumps to the top immediately.
+            return [...next].sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned));
+          }),
+        () => api.updateConversation(id, USER_ID, { pinned }),
+        "failed to pin conversation",
+        refreshConversations
+      ),
+    [optimistic, refreshConversations]
   );
 
   const setConversationArchived = useCallback(
-    async (id: string, archived: boolean) => {
-      // Drop it from the list immediately when archiving (unless archived are shown).
-      setConversations((prev) =>
-        archived && !showArchived
-          ? prev.filter((c) => c.conversation_id !== id)
-          : prev.map((c) => (c.conversation_id === id ? { ...c, archived } : c))
-      );
-      if (archived && activeId === id) setActiveId(null);
-      try {
-        await api.updateConversation(id, USER_ID, { archived });
-      } catch (err) {
-        console.error("failed to archive conversation", err);
-        refreshConversations().catch(() => {});
-      }
-    },
-    [activeId, showArchived, refreshConversations]
+    (id: string, archived: boolean) =>
+      optimistic(
+        () => {
+          // Drop it from the list immediately when archiving (unless archived are shown).
+          setConversations((prev) =>
+            archived && !showArchived
+              ? prev.filter((c) => c.conversation_id !== id)
+              : prev.map((c) => (c.conversation_id === id ? { ...c, archived } : c))
+          );
+          if (archived && activeId === id) setActiveId(null);
+        },
+        () => api.updateConversation(id, USER_ID, { archived }),
+        "failed to archive conversation",
+        refreshConversations
+      ),
+    [activeId, showArchived, optimistic, refreshConversations]
   );
 
   const deleteConversation = useCallback(
-    async (id: string) => {
-      setConversations((prev) => prev.filter((c) => c.conversation_id !== id));
-      if (activeId === id) setActiveId(null);
-      try {
-        await api.deleteConversation(id, USER_ID);
-      } catch (err) {
-        console.error("failed to delete conversation", err);
-        refreshConversations().catch(() => {});
-      }
-    },
-    [activeId, refreshConversations]
+    (id: string) =>
+      optimistic(
+        () => {
+          setConversations((prev) => prev.filter((c) => c.conversation_id !== id));
+          if (activeId === id) setActiveId(null);
+        },
+        () => api.deleteConversation(id, USER_ID),
+        "failed to delete conversation",
+        refreshConversations
+      ),
+    [activeId, optimistic, refreshConversations]
   );
 
   const newProject = useCallback(async (title?: string) => {
@@ -462,34 +452,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  /** Optimistically merge a patch onto one local project row. */
+  const patchProjectRow = useCallback((id: string, patch: Partial<Project>) => {
+    setProjects((prev) =>
+      prev.map((p) => (p.project_id === id ? { ...p, ...patch } : p))
+    );
+  }, []);
+
   const setProjectSystemPrompt = useCallback(
-    async (id: string, prompt: string) => {
-      setProjects((prev) =>
-        prev.map((p) => (p.project_id === id ? { ...p, system_prompt: prompt } : p))
-      );
-      try {
-        await api.updateProject(id, USER_ID, { system_prompt: prompt });
-      } catch (err) {
-        console.error("failed to update project prompt", err);
-        refreshProjects().catch(() => {});
-      }
-    },
-    [refreshProjects]
+    (id: string, prompt: string) =>
+      optimistic(
+        () => patchProjectRow(id, { system_prompt: prompt }),
+        () => api.updateProject(id, USER_ID, { system_prompt: prompt }),
+        "failed to update project prompt",
+        refreshProjects
+      ),
+    [optimistic, patchProjectRow, refreshProjects]
   );
 
   const setProjectTitle = useCallback(
-    async (id: string, title: string) => {
-      setProjects((prev) =>
-        prev.map((p) => (p.project_id === id ? { ...p, title } : p))
-      );
-      try {
-        await api.updateProject(id, USER_ID, { title });
-      } catch (err) {
-        console.error("failed to rename project", err);
-        refreshProjects().catch(() => {});
-      }
-    },
-    [refreshProjects]
+    (id: string, title: string) =>
+      optimistic(
+        () => patchProjectRow(id, { title }),
+        () => api.updateProject(id, USER_ID, { title }),
+        "failed to rename project",
+        refreshProjects
+      ),
+    [optimistic, patchProjectRow, refreshProjects]
   );
 
   const deleteProject = useCallback(
@@ -525,18 +514,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setSkills(await api.listSkills(USER_ID));
     } catch (err) {
       console.error("failed to load skills", err);
-    }
-  }, []);
-
-  const syncSkills = useCallback(async () => {
-    setSyncingSkills(true);
-    try {
-      await api.syncSkills(USER_ID);
-      setSkills(await api.listSkills(USER_ID));
-    } catch (err) {
-      console.error("failed to sync skills", err);
-    } finally {
-      setSyncingSkills(false);
     }
   }, []);
 
@@ -612,31 +589,28 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const updateAgent = useCallback(
-    async (agentId: string, patch: Partial<Omit<AgentSpec, "agent_id" | "name">>) => {
-      setAgents((prev) =>
-        prev.map((a) => (a.agent_id === agentId ? { ...a, ...patch } : a))
-      );
-      try {
-        await api.updateAgent(agentId, USER_ID, patch);
-      } catch (err) {
-        console.error("failed to update agent", err);
-        refreshAgents().catch(() => {});
-      }
-    },
-    [refreshAgents]
+    (agentId: string, patch: Partial<Omit<AgentSpec, "agent_id" | "name">>) =>
+      optimistic(
+        () =>
+          setAgents((prev) =>
+            prev.map((a) => (a.agent_id === agentId ? { ...a, ...patch } : a))
+          ),
+        () => api.updateAgent(agentId, USER_ID, patch),
+        "failed to update agent",
+        refreshAgents
+      ),
+    [optimistic, refreshAgents]
   );
 
   const deleteAgent = useCallback(
-    async (agentId: string) => {
-      setAgents((prev) => prev.filter((a) => a.agent_id !== agentId));
-      try {
-        await api.deleteAgent(agentId, USER_ID);
-      } catch (err) {
-        console.error("failed to delete agent", err);
-        refreshAgents().catch(() => {});
-      }
-    },
-    [refreshAgents]
+    (agentId: string) =>
+      optimistic(
+        () => setAgents((prev) => prev.filter((a) => a.agent_id !== agentId)),
+        () => api.deleteAgent(agentId, USER_ID),
+        "failed to delete agent",
+        refreshAgents
+      ),
+    [optimistic, refreshAgents]
   );
 
   // --- Local model manager ----------------------------------------------------------------
@@ -785,9 +759,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Open (or re-open, after a refresh) the SSE for one download and pipe its frames into `downloads`.
-  // Guarded by `attachedDownloads` so startDownload + refreshDownloads can't double-attach one file.
-
   const deleteModel = useCallback(
     async (filename: string) => {
       setLocalModels((prev) => prev.filter((m) => m.filename !== filename));
@@ -935,12 +906,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showArchived]);
 
+  const activeConversation =
+    conversations.find((c) => c.conversation_id === activeId) ?? null;
+
   return (
     <AppContext.Provider
       value={{
         userId: USER_ID,
         conversations,
         activeId,
+        activeConversation,
         activeProjectId,
         selectProject,
         loading,
@@ -960,7 +935,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setConversationMode,
         setConversationSystemPrompt,
         setConversationSwarmSettings,
-        setConversationSkills,
         setConversationProject,
         setConversationPinned,
         setConversationArchived,
@@ -975,9 +949,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setProjectTitle,
         deleteProject,
         skills,
-        syncingSkills,
-        refreshSkills,
-        syncSkills,
         catalog,
         catalogLoading,
         refreshCatalog,
@@ -995,16 +966,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         openSettings,
         closeSettings,
         localModels,
-        refreshModels,
         hardware,
-        refreshHardware,
         saveHardware,
         detectHardware,
         llamacppStatus,
         refreshLlamacppStatus,
         downloads,
         startDownload,
-        refreshDownloads,
         deleteModel,
         loadingModel,
         loadModel,

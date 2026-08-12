@@ -115,15 +115,18 @@ def _build_prompt(transcript: str, facts: list[dict], profile: str) -> str:
     )
 
 
-async def curate_memory(deps: GraphDependencies) -> None:
+async def curate_memory(deps: GraphDependencies, count: int | None = None) -> None:
     """Run one curation pass: extract/dedupe facts, rewrite the profile, optionally grow the graph.
 
     Builds a fresh single-purpose agent granted the memory + ontology tools (plus update_user_profile)
     — but **no persistence hooks** (a curator run must not be recorded as a conversation turn, nor
     recurse into curation). Runs on an isolated deps copy so the ontology propose->create ordering
     guard starts clean. Always advances the curation watermark so the threshold gate moves forward.
+    ``count`` is the current message count when the caller (the gate) already knows it; omitted, it
+    is looked up here.
     """
-    count = await repo.count_messages(deps.db, deps.conversation_id)
+    if count is None:
+        count = await repo.count_messages(deps.db, deps.conversation_id)
     messages = await repo.get_recent_messages(deps.db, deps.conversation_id, limit=_TRANSCRIPT_LIMIT)
     transcript = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
     facts = await repo.list_facts(deps.db, deps.user_id, limit=_FACTS_LIMIT)
@@ -147,19 +150,21 @@ async def curate_memory(deps: GraphDependencies) -> None:
     logger.debug("curated memory for %s at %d messages", deps.conversation_id, count)
 
 
-async def maybe_curate_memory(deps: GraphDependencies) -> None:
+async def maybe_curate_memory(deps: GraphDependencies, count: int | None = None) -> None:
     """Run a curation pass iff enabled and enough new messages have accumulated since the last one.
 
     Intended to be invoked (best-effort) from the after-run persistence hook, so any failure here is
     swallowed and never crashes the agent loop. The (slow) curator agent loop only runs once every
-    ``MEMORY_CURATION_EVERY_N_MESSAGES`` messages.
+    ``MEMORY_CURATION_EVERY_N_MESSAGES`` messages. ``count`` lets that hook pass the message count
+    it already computed instead of recounting; omitted, it is looked up here.
     """
     if not MEMORY_CURATION_ENABLED:
         return
-    count = await repo.count_messages(deps.db, deps.conversation_id)
+    if count is None:
+        count = await repo.count_messages(deps.db, deps.conversation_id)
     if count <= 0:
         return
     watermark = await repo.get_memory_curation_watermark(deps.db, deps.conversation_id)
     if count - watermark < MEMORY_CURATION_EVERY_N_MESSAGES:
         return
-    await curate_memory(deps)
+    await curate_memory(deps, count)

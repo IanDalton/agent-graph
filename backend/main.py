@@ -20,15 +20,8 @@ from pydantic_ai import Agent
 from pydantic_ai.capabilities import Thinking
 from pydantic_ai.messages import (
     BinaryContent,
-    FunctionToolCallEvent,
-    FunctionToolResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
-    PartDeltaEvent,
-    PartStartEvent,
-    TextPart,
-    TextPartDelta,
-    ThinkingPartDelta,
 )
 
 from backend.db import repository as repo
@@ -37,7 +30,6 @@ from backend.db.dependencies import GraphDependencies
 from backend.embeddings import Embedder
 from backend.model_selection import default_model_label, is_vision_capable, resolve_model
 from backend.reasoning_split import ReasoningSplitter
-from backend.serialization import _jsonable
 from backend.skills.document_capability import build_documents
 from backend.skills.graph_capability import build_memory
 from backend.skills.ontology_capability import build_ontology
@@ -51,6 +43,14 @@ from backend.skills.system_prompt import (
     register_orchestrator_skills,
     register_system_prompt,
 )
+from backend.streaming import (
+    created_document_frame,
+    flush_splitter,
+    iter_result_documents,
+    map_stream_event,
+    tool_call_payload,
+)
+from backend.uploads import is_binary_attachment, persist_upload
 from backend.web.client import WebClient, html_to_text
 
 logger = logging.getLogger("agent_graph.main")
@@ -98,7 +98,6 @@ def build_agent(
     effort: str | None = None,
     mode: str | None = None,
     system_prompt: str | None = None,
-    enabled_skills: list[str] | None = None,
     project_prompt: str | None = None,
 ) -> Agent[GraphDependencies, str]:
     """Construct the agent.
@@ -125,11 +124,11 @@ def build_agent(
     project's prompt, layered in between the base and the conversation prompt. Both main agent only
     — delegated sub-agents keep their own task-specific prompts.
 
-    ``enabled_skills`` are the marketplace skills active for the conversation (the whole account
-    library). For non-swarm modes the Skills capability is always added — it provides ``load_skill``
-    for the active library AND ``save_skill`` so the agent can author its own skills (including its
-    first, when the library is empty). The names also ride on the deps for the per-turn description
-    block + sandbox file mounting.
+    For non-swarm modes the Skills capability is always added — it provides ``load_skill`` for the
+    active library AND ``save_skill`` so the agent can author its own skills (including its first,
+    when the library is empty). The active skill names ride on
+    ``GraphDependencies.enabled_skills`` per run (the per-turn description block + sandbox file
+    mounting), not here.
     """
     effort = effort if effort in THINKING_EFFORTS else DEFAULT_EFFORT
     mode = mode if mode in MODES else DEFAULT_MODE
@@ -137,7 +136,7 @@ def build_agent(
         resolve_model(model),
         deps_type=GraphDependencies,
         instructions=compose_instructions(system_prompt, project_prompt),
-        capabilities=_capabilities_for_mode(mode, effort, enabled_skills),
+        capabilities=_capabilities_for_mode(mode, effort),
     )
     # Auto-load the user's relevant stored facts into the system prompt each run (and the date).
     register_system_prompt(agent)
@@ -148,18 +147,15 @@ def build_agent(
     return agent
 
 
-def _capabilities_for_mode(
-    mode: str, effort: str, enabled_skills: list[str] | None = None
-) -> list[Any]:
+def _capabilities_for_mode(mode: str, effort: str) -> list[Any]:
     """The capability bundles for an agent profile (see :func:`build_agent` for the rationale).
 
     Factored out so the context-window meter can introspect the exact tool set a mode exposes
     without rebuilding the agent's other wiring.
 
     The Skills capability (``load_skill`` + ``save_skill``) is always added for non-swarm modes —
-    even with an empty library — so the agent can author its own first skill. ``enabled_skills`` is
-    accepted for call-site compatibility but no longer gates the bundle (the active library still
-    rides on ``GraphDependencies.enabled_skills`` per turn).
+    even with an empty library — so the agent can author its own first skill. The active library
+    rides on ``GraphDependencies.enabled_skills`` per turn.
     """
     if mode == "swarm":
         # Pure orchestrator: no web/sandbox/ontology/document tools, so it cannot do the work
@@ -285,31 +281,13 @@ def message_history_text(rows: list[dict[str, Any]]) -> str:
     return "\n".join(c for c in chunks if c)
 
 
-def _created_frame(info: Any) -> dict[str, Any] | None:
-    """A ``created`` document frame from a DocumentInfo-shaped value (model or dict), or None."""
-    get = info.get if isinstance(info, dict) else lambda k: getattr(info, k, None)
-    document_id = get("document_id")
-    if not document_id:
-        return None
-    return {
-        "type": "document",
-        "action": "created",
-        "document_id": str(document_id),
-        "title": str(get("title") or ""),
-        "mime_type": str(get("mime_type") or "text/markdown"),
-    }
-
-
-def _documents_of(value: Any) -> list[Any]:
-    """The ``documents`` list of a result (model or dict), or ``[]``."""
-    docs = value.get("documents") if isinstance(value, dict) else getattr(value, "documents", None)
-    return list(docs or [])
-
-
-# Tools whose result carries a ``documents`` list of artifacts persisted during the call:
-# run_python's /out files, and the documents a delegated specialist created (send_message /
-# deep_research outcomes; send_messages nests one such report per message).
-_DOCUMENT_BEARING_TOOLS = frozenset({"run_python", "send_message", "deep_research"})
+# Tools whose finished result carries persisted documents to surface as artifact cards:
+# create_document's own DocumentInfo result; run_python's /out files and the documents a
+# delegated specialist created (send_message / deep_research outcomes); send_messages nests one
+# such report per message. See backend.streaming.iter_result_documents.
+_DOCUMENT_TOOLS = frozenset(
+    {"create_document", "run_python", "send_message", "deep_research", "send_messages"}
+)
 
 
 def _document_events(
@@ -321,28 +299,12 @@ def _document_events(
     the document. ``create_document`` returns a ``DocumentInfo`` (id/title/mime ride on the tool
     result); ``run_python``/``send_message``/``deep_research`` results carry a ``documents`` list
     of everything persisted during the call (one frame each), and ``send_messages`` nests one such
-    report per delivered message; ``update_document`` returns a plain string, so the id comes from
-    the call's args (which Pydantic AI nests under the ``args`` parameter of the tool signature).
+    report per delivered message (see :func:`backend.streaming.iter_result_documents`);
+    ``update_document`` returns a plain string, so the id comes from the call's args (which
+    Pydantic AI nests under the ``args`` parameter of the tool signature).
     """
-    if tool_name == "create_document":
-        frame = _created_frame(content)
-        return [frame] if frame else []
-    if tool_name in _DOCUMENT_BEARING_TOOLS:
-        return [frame for d in _documents_of(content) if (frame := _created_frame(d))]
-    if tool_name == "send_messages":
-        reports = (
-            content.get("reports") if isinstance(content, dict)
-            else getattr(content, "reports", None)
-        )
-        return [
-            frame
-            for report in reports or []
-            for d in _documents_of(report)
-            if (frame := _created_frame(d))
-        ]
     if tool_name == "update_document":
-        inner = (args or {}).get("args")
-        data = inner if isinstance(inner, dict) else (args or {})
+        data = tool_call_payload(args)
         document_id = data.get("document_id")
         if not document_id:
             return []
@@ -355,27 +317,24 @@ def _document_events(
                 "mime_type": "",
             }
         ]
-    return []
+    return [
+        frame
+        for doc in iter_result_documents(tool_name, content, tools=_DOCUMENT_TOOLS)
+        if (frame := created_document_frame(doc))
+    ]
 
 
 # --- File attachments (user uploads the agent reads) ----------------------------------------
-# Images and PDFs are handed to the model as BinaryContent (native vision / PDF reading); every
-# textual type is decoded and inlined as text so it works on ANY provider, including non-vision
-# models. Unknown mime types are skipped (the API layer also filters by mime). The inlined-text cap
-# bounds context growth — and note that BinaryContent parts are re-sent on every subsequent turn
-# (faithful replay; see _to_message_history), so attachment count/size are bounded in api.py too.
-_BINARY_PREFIXES = ("image/",)
-_BINARY_EXACT = frozenset({"application/pdf"})
+# Images and PDFs (backend.uploads.is_binary_attachment) are handed to the model as BinaryContent
+# (native vision / PDF reading); the textual types below are decoded and inlined as text so they
+# work on ANY provider, including non-vision models. Unknown mime types are skipped (the API layer
+# also filters by mime). The inlined-text cap bounds context growth — and note that BinaryContent
+# parts are re-sent on every subsequent turn (faithful replay; see _to_message_history), so
+# attachment count/size are bounded in api.py too.
 _TEXT_EXACT = frozenset(
     {"text/html", "text/plain", "text/csv", "text/markdown", "application/json"}
 )
 _MAX_INLINE_TEXT_CHARS = 200_000
-
-
-def _is_binary_attachment(mime: str) -> bool:
-    """True for mime types passed to the model as BinaryContent (images + PDF), else inlined/skipped."""
-    mime = (mime or "").lower()
-    return mime in _BINARY_EXACT or any(mime.startswith(p) for p in _BINARY_PREFIXES)
 
 
 def build_user_content(
@@ -401,7 +360,7 @@ def build_user_content(
         name = str(att.get("filename") or "file")
         data = att.get("data") or ""
         try:
-            if _is_binary_attachment(mime):
+            if is_binary_attachment(mime):
                 binaries.append(BinaryContent(data=base64.b64decode(data), media_type=mime))
             elif mime in _TEXT_EXACT:
                 raw = base64.b64decode(data).decode("utf-8", errors="replace")
@@ -510,7 +469,8 @@ async def stream_run(
             swarm = {}
         # Skills are an ACCOUNT-WIDE library, auto-enabled in every (non-swarm) conversation: the
         # active set is the user's whole installed/authored library, not a per-conversation subset.
-        # Empty ⇒ the Skills capability is omitted. Tolerant: a lookup failure means no skills.
+        # The names ride on the deps (description block + sandbox mounts); the capability itself is
+        # always present for non-swarm modes. Tolerant: a lookup failure means no skills.
         try:
             enabled_skills = [s["name"] for s in await repo.list_skills(db, user_id) if s.get("name")]
         except Exception:  # noqa: BLE001 — a missing library must never block a turn.
@@ -533,7 +493,6 @@ async def stream_run(
             effort,
             mode=mode,
             system_prompt=system_prompt,
-            enabled_skills=enabled_skills,
             project_prompt=project_prompt,
         )
         # Live trace channel: the parent run AND every sub-agent (run_subagent) push frames onto
@@ -576,28 +535,25 @@ async def stream_run(
             except Exception:  # noqa: BLE001 — best-effort; create_document still sets the property.
                 logger.warning("ensuring conversation before uploads failed", exc_info=True)
         for att in attachments or []:
-            mime = str(att.get("mime_type") or "application/octet-stream")
             name = str(att.get("filename") or "upload")
-            data = att.get("data") or ""
             try:
-                if _is_binary_attachment(mime):
-                    body, encoding = data, "base64"
-                else:
-                    body, encoding = base64.b64decode(data).decode("utf-8", errors="replace"), "text"
-                # Embed text uploads so they're semantically searchable (best-effort; binary
-                # artifacts and a disabled/failed embedder simply store no vector → LIKE fallback).
-                embedding = None
-                if encoding == "text" and embedder is not None:
-                    try:
-                        embedding = await embedder.embed(body)
-                    except Exception:  # noqa: BLE001 — embedding is best-effort.
-                        logger.warning("embedding uploaded file %r failed", name, exc_info=True)
-                document_id = await repo.create_document(
-                    db, user_id, conversation_id, title=name, content=body,
-                    mime_type=mime, encoding=encoding, embedding=embedding,
+                # Shared decode → embed → persist pipeline (text uploads are embedded so they're
+                # semantically searchable; see backend.uploads.persist_upload).
+                info = await persist_upload(
+                    db,
+                    user_id,
+                    filename=att.get("filename"),
+                    mime_type=att.get("mime_type"),
+                    data=att.get("data") or "",
+                    conversation_id=conversation_id,
+                    embedder=embedder,
                 )
                 uploaded.append(
-                    {"document_id": document_id, "filename": name, "mime_type": mime}
+                    {
+                        "document_id": info["document_id"],
+                        "filename": info["filename"],
+                        "mime_type": info["mime_type"],
+                    }
                 )
             except Exception:  # noqa: BLE001 — a failed upload-persist must not block the turn.
                 logger.warning("failed to persist uploaded file %r", name, exc_info=True)
@@ -633,61 +589,36 @@ async def stream_run(
                 thinking_text += text
             sink.put_nowait({"type": channel, "delta": text})
 
+        def _on_tool_call(part: Any) -> None:
+            # _document_events needs update_document's args later (its return is a plain string).
+            call_args[part.tool_call_id] = part.args_as_dict() or {}
+
+        def _on_tool_result(part: Any) -> None:
+            # Feature persisted documents right after the tool_result (artifact card + side panel).
+            for doc in _document_events(
+                getattr(part, "tool_name", None),
+                getattr(part, "content", None),
+                call_args.get(getattr(part, "tool_call_id", None) or ""),
+            ):
+                sink.put_nowait(doc)
+
         def _emit_parent(event: Any) -> None:
             """Map one orchestrator event to frames and push them onto the sink (untagged).
 
             Untagged frames (no ``agent_id``) are the orchestrator's own work; sub-agents push
-            their own tagged frames onto the same sink from run_subagent.
+            their own tagged frames onto the same sink from run_subagent. skill_use_frame surfaces
+            "Using skill X" the moment the agent invokes a skill (parallel to the document frames
+            after create_document).
             """
-            nonlocal final_text
-            if isinstance(event, FunctionToolCallEvent):
-                call_args[event.part.tool_call_id] = event.part.args_as_dict() or {}
-                args = _jsonable(event.part.args)
-                sink.put_nowait({
-                    "type": "tool_call",
-                    "tool_name": event.part.tool_name,
-                    "tool_call_id": event.part.tool_call_id,
-                    "args": args,
-                })
-                # Surface "Using skill X" the moment the agent invokes a skill (parallel to the
-                # document frames after create_document).
-                skill_frame = skill_use_frame(event.part.tool_name, args)
-                if skill_frame is not None:
-                    sink.put_nowait(skill_frame)
-                return
-            if isinstance(event, FunctionToolResultEvent):
-                part = event.part
-                tool_name = getattr(part, "tool_name", None)
-                sink.put_nowait({
-                    "type": "tool_result",
-                    "tool_name": tool_name,
-                    "tool_call_id": getattr(part, "tool_call_id", None),
-                    "content": _jsonable(getattr(part, "content", None)),
-                })
-                for doc in _document_events(
-                    tool_name,
-                    getattr(part, "content", None),
-                    call_args.get(getattr(part, "tool_call_id", None) or ""),
-                ):
-                    sink.put_nowait(doc)
-                return
-
-            node = event
-            if isinstance(event, PartStartEvent):
-                node = event.part
-            elif isinstance(event, PartDeltaEvent):
-                node = event.delta
-
-            if isinstance(node, ThinkingPartDelta):
-                if node.content_delta:
-                    for channel, text in splitter.feed_thinking(node.content_delta):
-                        _route(channel, text)
-            elif isinstance(node, TextPart):
-                for channel, text in splitter.feed_text(node.content):
-                    _route(channel, text)
-            elif isinstance(node, TextPartDelta):
-                for channel, text in splitter.feed_text(node.content_delta):
-                    _route(channel, text)
+            map_stream_event(
+                event,
+                splitter=splitter,
+                emit=sink.put_nowait,
+                route=_route,
+                skill_frame=skill_use_frame,
+                on_tool_call=_on_tool_call,
+                on_tool_result=_on_tool_result,
+            )
 
         async def _drive() -> None:
             """Run the parent agent, feeding frames onto the sink; always end with the sentinel."""
@@ -698,8 +629,7 @@ async def stream_run(
                     async for event in stream:
                         _emit_parent(event)
                 # Release any partial-tag tail the splitter held back at the very end.
-                for channel, text in splitter.flush():
-                    _route(channel, text)
+                flush_splitter(splitter, _route)
                 # Fallback: the model reasoned but produced no answer — typically a local reasoning
                 # model cut off mid-<think> (no closing tag, so everything stayed on the thinking
                 # channel). Without this the UI is stuck showing an open reasoning bubble with no

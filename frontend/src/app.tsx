@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, GripVertical } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { usePersistedState } from "@/hooks/usepersistedstate";
 import { AppProvider } from "@/state/appcontext";
 import { Sidebar } from "@/panes/sidebar";
 import { Canvas } from "@/panes/canvas";
@@ -113,16 +114,16 @@ function Shell() {
     if (typeof window === "undefined") return 1440;
     return window.innerWidth;
   });
-  const [leftWidth, setLeftWidth] = useState(() =>
+  const [leftWidth, setLeftWidth] = usePersistedState(LAYOUT_KEYS.leftWidth, () =>
     clamp(readStoredNumber(LAYOUT_KEYS.leftWidth, DEFAULT_LEFT_WIDTH), MIN_LEFT_WIDTH, 640)
   );
-  const [rightWidth, setRightWidth] = useState(() =>
+  const [rightWidth, setRightWidth] = usePersistedState(LAYOUT_KEYS.rightWidth, () =>
     clamp(readStoredNumber(LAYOUT_KEYS.rightWidth, DEFAULT_RIGHT_WIDTH), MIN_RIGHT_WIDTH, 800)
   );
-  const [leftCollapsed, setLeftCollapsed] = useState(() =>
+  const [leftCollapsed, setLeftCollapsed] = usePersistedState(LAYOUT_KEYS.leftCollapsed, () =>
     readStoredBoolean(LAYOUT_KEYS.leftCollapsed, false)
   );
-  const [rightCollapsed, setRightCollapsed] = useState(() =>
+  const [rightCollapsed, setRightCollapsed] = usePersistedState(LAYOUT_KEYS.rightCollapsed, () =>
     readStoredBoolean(LAYOUT_KEYS.rightCollapsed, false)
   );
   const [resizeState, setResizeState] = useState<ResizeState | null>(null);
@@ -142,38 +143,6 @@ function Shell() {
   useEffect(() => {
     rightWidthRef.current = rightWidth;
   }, [rightWidth]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LAYOUT_KEYS.leftWidth, String(leftWidth));
-    } catch {
-      // Ignore disabled storage.
-    }
-  }, [leftWidth]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LAYOUT_KEYS.rightWidth, String(rightWidth));
-    } catch {
-      // Ignore disabled storage.
-    }
-  }, [rightWidth]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LAYOUT_KEYS.leftCollapsed, String(leftCollapsed));
-    } catch {
-      // Ignore disabled storage.
-    }
-  }, [leftCollapsed]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(LAYOUT_KEYS.rightCollapsed, String(rightCollapsed));
-    } catch {
-      // Ignore disabled storage.
-    }
-  }, [rightCollapsed]);
 
   useEffect(() => {
     if (!resizeState) return;

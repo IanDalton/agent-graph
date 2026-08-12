@@ -33,6 +33,11 @@ _META_DIRNAME = ".agent-graph"
 _MANIFEST_NAME = "manifest.json"
 HARDWARE_FILENAME = "hardware.json"
 LOCAL_PREFIX = "local/"
+# A per-model Jinja chat-template override lives beside the GGUF as ``<stem>.chat_template.jinja``.
+# Some community/abliterated GGUF repacks ship a chat template whose defensive ``raise_exception``
+# guards break llama.cpp's automatic tool-call parser generation; dropping a sanitized template here
+# (passed via ``--chat-template-file``) lets such a model still serve tools. See ``chat_template_for``.
+CHAT_TEMPLATE_SUFFIX = ".chat_template.jinja"
 
 
 def models_dir() -> Path:
@@ -52,10 +57,14 @@ def hardware_path(base: Path | None = None) -> Path:
     return _meta_dir(base or models_dir()) / HARDWARE_FILENAME
 
 
+def gguf_stem(filename: str) -> str:
+    """``filename`` without a case-insensitive trailing ``.gguf`` extension, else unchanged."""
+    return filename[:-5] if filename.lower().endswith(".gguf") else filename
+
+
 def model_label(filename: str) -> str:
     """The UI/model label for a GGUF file: ``local/<stem>`` (``.gguf`` extension stripped)."""
-    stem = filename[:-5] if filename.lower().endswith(".gguf") else filename
-    return f"{LOCAL_PREFIX}{stem}"
+    return f"{LOCAL_PREFIX}{gguf_stem(filename)}"
 
 
 def load_manifest(base: Path | None = None) -> dict[str, Any]:
@@ -159,20 +168,46 @@ def remove_model(filename: str, base: Path | None = None) -> bool:
     return removed
 
 
+def chat_template_path_for(filename: str, base: Path | None = None) -> Path:
+    """The conventional sidecar chat-template path for a GGUF (``<stem>.chat_template.jinja``).
+
+    May not exist on disk — use :func:`chat_template_for` for an existence-checked lookup.
+    """
+    base = base or models_dir()
+    return base / f"{gguf_stem(filename)}{CHAT_TEMPLATE_SUFFIX}"
+
+
+def chat_template_for(filename: str, base: Path | None = None) -> str:
+    """The sidecar chat-template path (as a string) if one exists for ``filename``, else ``""``.
+
+    Tolerant: an unreadable directory yields ``""``. The returned path is the override fed to
+    ``llama-server`` via ``--chat-template-file`` (see :func:`backend.models.recommend.launch_argv`).
+    """
+    path = chat_template_path_for(filename, base)
+    try:
+        return str(path) if path.is_file() else ""
+    except OSError:
+        return ""
+
+
 def local_model_labels(base: Path | None = None) -> list[str]:
     """The ``local/<name>`` labels for the model picker (one per installed GGUF)."""
     return [m["label"] for m in scan_models_dir(base)]
 
 
 __all__ = [
+    "LOCAL_PREFIX",
     "models_dir",
     "manifest_path",
     "hardware_path",
+    "gguf_stem",
     "model_label",
     "load_manifest",
     "save_manifest",
     "scan_models_dir",
     "add_to_manifest",
     "remove_model",
+    "chat_template_path_for",
+    "chat_template_for",
     "local_model_labels",
 ]

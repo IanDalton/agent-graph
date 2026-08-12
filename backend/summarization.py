@@ -34,13 +34,17 @@ _SUMMARY_INSTRUCTIONS = (
 )
 
 
-async def generate_summary(db: ArcadeClient, conversation_id: str) -> str:
+async def generate_summary(
+    db: ArcadeClient, conversation_id: str, count: int | None = None
+) -> str:
     """Run the LLM summarizer over the conversation and store the result. Returns the summary.
 
     Always regenerates (no threshold) — used by the force-refresh endpoint. Returns ``""`` if the
-    conversation has no messages yet.
+    conversation has no messages yet. ``count`` is the current message count when the caller
+    already knows it (the gate below); omitted, it is looked up here.
     """
-    count = await repo.count_messages(db, conversation_id)
+    if count is None:
+        count = await repo.count_messages(db, conversation_id)
     if count <= 0:
         return ""
     messages = await repo.get_recent_messages(db, conversation_id, limit=30)
@@ -58,18 +62,22 @@ async def generate_summary(db: ArcadeClient, conversation_id: str) -> str:
     return summary
 
 
-async def maybe_refresh_summary(db: ArcadeClient, conversation_id: str) -> None:
+async def maybe_refresh_summary(
+    db: ArcadeClient, conversation_id: str, count: int | None = None
+) -> None:
     """Regenerate and store the conversation summary iff enough new messages have accumulated.
 
     Compares the current message count against the count recorded when the summary was last
     generated; only runs the (slow) LLM call once the delta reaches ``SUMMARY_EVERY_N_MESSAGES``.
     Intended to be invoked from the after-run persistence hook (wrapped in best-effort there), so a
-    failure here never crashes the agent loop.
+    failure here never crashes the agent loop. ``count`` lets that hook pass the message count it
+    already computed instead of recounting; omitted, it is looked up here.
     """
-    count = await repo.count_messages(db, conversation_id)
+    if count is None:
+        count = await repo.count_messages(db, conversation_id)
     if count <= 0:
         return
     meta = await repo.get_conversation_summary(db, conversation_id)
     if count - meta["summary_message_count"] < SUMMARY_EVERY_N_MESSAGES:
         return
-    await generate_summary(db, conversation_id)
+    await generate_summary(db, conversation_id, count)

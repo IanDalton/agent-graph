@@ -83,8 +83,8 @@ Data flows through one repository layer so tools and hooks never duplicate SQL. 
   upsert-by-name = edit). **Skills are account-wide and auto-enabled:** the active skill set for a
   regular/research turn is the user's WHOLE library (`stream_run` derives `enabled_skills` from
   `repo.list_skills`, not per-conversation) — so installing/authoring a skill makes it active in
-  every chat. (`set/get_conversation_enabled_skills` + the `Conversation.enabled_skills` column
-  remain but are vestigial — no longer read for activation.) In swarm mode the active set per
+  every chat. (The old per-conversation `enabled_skills` plumbing has been removed end-to-end;
+  only the unused `Conversation.enabled_skills` column DDL remains.) In swarm mode the active set per
   specialist is its `AgentSpec.skills` instead (the orchestrator assigns).
   **Projects:** `create_project`/`list_projects`/`get_project`/`update_project`/
   `get_project_system_prompt` and `delete_project` persist `Project` vertices (user-scoped,
@@ -380,6 +380,15 @@ Data flows through one repository layer so tools and hooks never duplicate SQL. 
   appends them under an `ADDITIONAL INSTRUCTIONS (from the user)` header on top of
   `BASE_SYSTEM_PROMPT`; `stream_run` reads them each turn via `repo.get_conversation_system_prompt`
   (tolerant) and passes them to `build_agent(..., system_prompt=)`. Main agent only.
+- **Shared leaf helpers:** `backend/http_retry.py` (the capped-backoff retry loop used by all five
+  httpx wrappers — ArcadeClient retries only 503, the rest all 5xx; plus the `client_or`
+  use-injected-or-build-short-lived contextmanager), `backend/streaming.py` (the single
+  Pydantic-AI-event → stream-frame mapper shared by `main._emit_parent` and `subagent.run_subagent`,
+  plus `tool_call_payload` and the `iter_result_documents` document-extraction used by both
+  `main._document_events` and `subagent._document_collector`), and `backend/uploads.py`
+  (`is_binary_attachment` + `persist_upload`, the one upload decode/embed/persist pipeline shared by
+  `stream_run` attachments and `POST /api/projects/{id}/documents`). Extend these instead of
+  re-implementing retry/frame-mapping/upload logic at a call site.
 - **`backend/main.py`** — `build_agent()` (model from `AGENT_MODEL` escape hatch, else a local
   **llama.cpp** model via `model_selection.resolve_model` — an `OpenAIChatModel`+`OpenAIProvider`
   pointed at `LLAMACPP_BASE_URL`) and an async `run(prompt, user_id, conversation_id)` that points `ArcadeClient` at
@@ -440,17 +449,27 @@ Data flows through one repository layer so tools and hooks never duplicate SQL. 
   repo's quant files+sizes, read `config.json`, and **stream-download** a `.gguf` with progress —
   tolerant module helpers + a `HuggingFaceClient`); `hardware.py` (the editable `HardwareProfile` —
   the **source of truth** for recommendations — + best-effort `nvidia-smi`/`/proc/meminfo` detection,
-  stdlib only; also a small `KNOWN_GPUS` catalog + `vram_for_name` so a typed GPU name auto-fills
-  VRAM); `recommend.py` (pure VRAM/GQA-KV-cache math → a `fit` classification
+  stdlib only; also a small `KNOWN_GPUS` catalog — served via `/api/config` — so a typed GPU name
+  auto-fills VRAM client-side); `recommend.py` (pure VRAM/GQA-KV-cache math → a `fit` classification
   gpu/partial/cpu/too_big + `-ngl`/`-c`/KV-quant/flash-attn/batch/threads and the `llama-server`
   launch command via `launch_argv`/`launch_command`, incl. an `-hf` self-download variant; the
   reported VRAM estimate is `weights + KV cache + a fixed `_GPU_OVERHEAD`` (the 10%/1 GiB `reserve`
   is a *fit budget* only, never added to the estimate, so the number reflects the model's footprint
   not the card size) and is exposed split into `weights_mb`/`kv_cache_mb`/`overhead_mb`; by default
   the GPU path maximizes the context up to `model_max_ctx`; the `Recommendation` carries
-  `model_max_ctx` so the UI slider knows its bound); `library.py` (the
+  `model_max_ctx` so the UI slider knows its bound. **Chat-template override:** `launch_argv`/
+  `launch_command` take an optional `chat_template_path` that emits `--jinja --chat-template-file
+  <path>`, overriding a GGUF's embedded chat template. This rescues community/abliterated GGUF
+  repacks whose embedded template's defensive `raise_exception` guards (e.g. *"System message must
+  be at the beginning."*) break llama.cpp's **automatic tool-call parser generation** — fatal 400 on
+  any tools turn, which is every agent-graph mode. Drop a sanitized template beside the GGUF as
+  `<stem>.chat_template.jinja` (`library.chat_template_for(filename)` finds it; both
+  `/api/llamacpp/load` and `/api/models/recommend` pass it through) — same tool format, raises
+  neutered so the parser probe can't throw); `library.py` (the
   filesystem manifest of downloaded GGUFs on `LLAMACPP_MODELS_DIR`, reconciled with on-disk files;
-  models' UI label is `local/<stem>`); and **`llama_runtime.py`** — manage the local llama-server
+  models' UI label is `local/<stem>`; `chat_template_for`/`chat_template_path_for` resolve the
+  optional `<stem>.chat_template.jinja` sidecar — a non-`.gguf` file, so it's never listed as a
+  model); and **`llama_runtime.py`** — manage the local llama-server
   *container* over the mounted **Docker socket** (the backend already ships the docker CLI for the
   sandbox): `detect_nvidia_via_docker` runs `nvidia-smi` *inside* the GPU-bearing llama-server
   container (the auto-detect fallback, since the backend image has no `nvidia-smi`), and

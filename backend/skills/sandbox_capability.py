@@ -21,6 +21,7 @@ result the model can read and react to, not raised.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import mimetypes
@@ -185,8 +186,12 @@ async def _materialize_skills(
     skills_dir = tempfile.mkdtemp(prefix="agent-skills-")
     wrote_any = False
     try:
-        for name in names:
-            skill = await repo.get_skill(deps.db, deps.user_id, name)
+        # Fetch all enabled skills concurrently; a failing fetch propagates and degrades to running
+        # without the mount, exactly as a failing sequential fetch did.
+        fetched = await asyncio.gather(
+            *(repo.get_skill(deps.db, deps.user_id, name) for name in names)
+        )
+        for name, skill in zip(names, fetched):
             if not skill:
                 continue
             base = os.path.join(skills_dir, name)
