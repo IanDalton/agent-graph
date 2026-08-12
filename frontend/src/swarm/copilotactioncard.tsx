@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronUp, Loader2, Pencil, TriangleAlert, UserPlus, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -78,13 +78,27 @@ function kindFromToolName(toolName: string | null): Proposal["kind"] | null {
 }
 
 /** Parse the current step into a normalized Proposal, preferring the settled `result` (once the
- *  tool call is done) and falling back to the in-flight `args` while it's still streaming. */
+ *  tool call is done) and falling back to the in-flight `args` while it's still streaming.
+ *
+ *  Once `step.tool.done`, `result` is EITHER the validated payload dict (its `kind` matches the
+ *  tool that produced it) OR — when the call failed `ModelRetry` validation — a plain error
+ *  string/list the model is being asked to correct, never a payload shape. Returning `null` for
+ *  that case (rather than a Proposal with every field defaulted) is deliberate: it lets the card
+ *  distinguish "nothing to show yet" from "don't render a blank card with Apply enabled". The
+ *  in-flight `args` preview (pre-`done`) is unaffected — it has no `kind` field to check and is
+ *  rendered best-effort even when mostly empty. */
 export function parseProposal(step: ToolStep): Proposal | null {
   const kind = kindFromToolName(step.tool.toolName);
   if (!kind) return null;
-  const source = step.tool.done ? step.tool.result : step.tool.args;
-  const o = unwrap(source) ?? {};
+  if (step.tool.done) {
+    const o = unwrap(step.tool.result);
+    if (!o || o.kind !== kind) return null; // ModelRetry failure or a malformed result
+    return buildProposal(kind, o);
+  }
+  return buildProposal(kind, unwrap(step.tool.args) ?? {});
+}
 
+function buildProposal(kind: Proposal["kind"], o: Record<string, unknown>): Proposal {
   if (kind === "create") {
     return {
       kind,
@@ -278,6 +292,7 @@ export function CopilotActionCard({ step, onError }: { step: ToolStep; onError: 
   const [applying, setApplying] = useState(false);
   const [applied, setApplied] = useState(false);
 
+  const kind = kindFromToolName(step.tool.toolName);
   const proposal = parseProposal(step);
 
   const targetAgentId = proposal && proposal.kind !== "create" ? proposal.agent_id : "";
@@ -287,26 +302,32 @@ export function CopilotActionCard({ step, onError }: { step: ToolStep; onError: 
     [agents, proposal?.kind, targetAgentId, targetName]
   );
 
-  // Stale detection: freeze the target's existence (+ updated_at, + create name-collision) at
-  // first render, then compare against the live roster on every render. Apply stays enabled
-  // regardless — this is advisory, not a block.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const baseline = useMemo(() => {
-    if (!proposal) return null;
-    if (proposal.kind === "create") {
-      return { collided: agents.some((a) => a.name === proposal.name) };
-    }
-    const t = resolveTarget(agents, targetAgentId, targetName);
-    return { existed: !!t, updatedAt: t?.updated_at };
-    // Intentionally empty deps: this must capture the state as of the FIRST render only.
-  }, []);
+  // Stale detection: freeze the target's existence (+ updated_at, + create name-collision) the
+  // first time the proposal is SETTLED (step.tool.done), then compare against the live roster on
+  // every render. Gated on `done` for the same reason Apply is: pre-done, `target` is resolved by
+  // name only (no agent_id yet) and the args preview can still be incomplete, so capturing then
+  // could freeze a false baseline (e.g. a same-named-but-wrong match) and misfire "stale" once the
+  // real, id-resolved target is known. A plain ref (not useMemo) is used deliberately — this must
+  // write once and then stay frozen even as `proposal`/`agents` keep changing identity every render.
+  const capturedBaselineRef = useRef<
+    | { kind: "create"; collided: boolean }
+    | { kind: "update" | "delete"; existed: boolean; updatedAt: string | undefined }
+    | null
+  >(null);
+  if (proposal && step.tool.done && capturedBaselineRef.current === null) {
+    capturedBaselineRef.current =
+      proposal.kind === "create"
+        ? { kind: "create", collided: agents.some((a) => a.name === proposal.name) }
+        : { kind: proposal.kind, existed: !!target, updatedAt: target?.updated_at };
+  }
+  const baseline = capturedBaselineRef.current;
 
   const stale = useMemo(() => {
     if (!proposal || !baseline) return false;
     if (proposal.kind === "create") {
-      return "collided" in baseline && agents.some((a) => a.name === proposal.name) !== baseline.collided;
+      return baseline.kind === "create" && agents.some((a) => a.name === proposal.name) !== baseline.collided;
     }
-    if (!("existed" in baseline)) return false;
+    if (baseline.kind === "create") return false;
     const existsNow = !!target;
     if (existsNow !== baseline.existed) return true;
     if (existsNow && target?.updated_at !== baseline.updatedAt) return true;
@@ -314,6 +335,17 @@ export function CopilotActionCard({ step, onError }: { step: ToolStep; onError: 
   }, [proposal, baseline, agents, target]);
 
   if (!proposal) {
+    // step.tool.done but the result wasn't a valid payload dict — a ModelRetry validation
+    // failure (a plain error string/list), which pydantic-ai feeds back to the model to correct
+    // on a follow-up call. Render a small muted notice, not a blank card with defaults and Apply
+    // enabled.
+    if (kind && step.tool.done) {
+      return (
+        <p className="px-1 text-[11px] italic text-muted-foreground">
+          Proposal failed validation — the copilot is correcting it.
+        </p>
+      );
+    }
     return (
       <div className="rounded-xl border border-dashed border-primary/40 bg-primary/5 px-3 py-2 text-xs text-muted-foreground">
         Proposal: <span className="font-mono font-medium text-foreground">{step.tool.toolName}</span>
