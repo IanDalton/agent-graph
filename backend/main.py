@@ -15,6 +15,7 @@ import logging
 import os
 import sys
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 from pydantic_ai import Agent
 from pydantic_ai.capabilities import Thinking
@@ -48,6 +49,7 @@ from backend.streaming import (
     flush_splitter,
     iter_result_documents,
     map_stream_event,
+    prepare_trace,
     tool_call_payload,
 )
 from backend.uploads import is_binary_attachment, persist_upload
@@ -447,6 +449,9 @@ async def stream_run(
     ):
         await db.ensure_database()
         await db.ensure_schema()
+        # Minted once per streamed turn; stamps the persisted Message rows so the reload path can
+        # join the TurnTrace this turn's frames are persisted under (see the drain loop below).
+        turn_id = uuid4().hex
         # The conversation's mode picks the agent profile, and its custom system prompt (if any)
         # is appended to the base prompt. Both are re-read each turn, so a UI change takes effect
         # next turn. Tolerant: a lookup failure (or a CLI conversation that doesn't exist yet)
@@ -511,6 +516,7 @@ async def stream_run(
             swarm_max_depth=swarm.get("max_depth"),
             enabled_skills=enabled_skills,
             project_id=project_id,
+            turn_id=turn_id,
         )
 
         # Load the prior turns of this thread so the agent retains context. The
@@ -647,12 +653,27 @@ async def stream_run(
                 sink.put_nowait(_STREAM_SENTINEL)
 
         task = asyncio.create_task(_drive())
+        trace_frames: list[dict] = []
         try:
             while True:
                 item = await sink.get()
                 if item is _STREAM_SENTINEL:
                     break
+                trace_frames.append(item)
                 yield item
+            # Persist the trace only for a turn that reached a real answer. On early generator
+            # close (client abort) this code never runs — no partial traces, matching message
+            # persistence (which also doesn't happen on abort). An `error` frame without a
+            # trailing `final` likewise persists no trace, by design.
+            if any(f.get("type") == "final" for f in trace_frames):
+                try:
+                    frames_json, _ = prepare_trace(trace_frames)
+                    await repo.append_turn_trace(db, conversation_id, turn_id, frames_json)
+                except Exception:  # noqa: BLE001 — trace persistence must never break the stream.
+                    logger.warning(
+                        "turn-trace persistence failed; reload will fall back to plain text",
+                        exc_info=True,
+                    )
         finally:
             # On a clean finish the task is already done; on early generator close (client
             # disconnect / abort) cancel it so the background run doesn't leak and hold the

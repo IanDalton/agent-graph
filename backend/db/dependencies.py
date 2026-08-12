@@ -85,3 +85,6 @@ class GraphDependencies:
     # the project's + the user's global reference documents) and by the project document tools
     # (list/read/search_project_documents) to scope their queries.
     project_id: str | None = None
+    # Minted per streamed turn by stream_run; stamps the persisted Message rows so the reload path
+    # can join the TurnTrace.
+    turn_id: str | None = None

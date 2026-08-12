@@ -332,13 +332,39 @@ async def remove_conversation(
     return {"deleted": conversation_id}
 
 
+def _attach_traces(rows: list[dict[str, Any]], traces: dict[str, list[Any]]) -> list[dict[str, Any]]:
+    """Attach each turn's stored trace to the LAST assistant row of that turn, in place.
+
+    Walks ``rows`` in reverse so the most recent assistant row for a given ``turn_id`` claims the
+    trace (a turn can, in principle, have produced more than one persisted assistant row — this
+    guarantees only one copy attaches). ``traces`` is consumed via ``pop`` as a side effect. Rows
+    without a matching trace are returned unchanged — no ``trace`` key, not a null one, to keep the
+    JSON clean.
+    """
+    for row in reversed(rows):
+        if row.get("role") != "assistant":
+            continue
+        turn_id = row.get("turn_id")
+        if turn_id and turn_id in traces:
+            row["trace"] = traces.pop(turn_id)
+    return rows
+
+
 @app.get("/api/conversations/{conversation_id}/messages")
 async def get_messages(conversation_id: str, user_id: str = "default") -> list[dict[str, Any]]:
     # Pure read, no schema ensure — a single ~40ms query on the pooled client. Tolerant: a missing
     # database/type (e.g. nothing written yet) yields an empty conversation, not an error.
     try:
         async with _client_for(user_id) as db:
-            return await repo.get_recent_messages(db, conversation_id)
+            rows = await repo.get_recent_messages(db, conversation_id)
+            # Attaching stored traces is its own tolerance boundary: a trace-read failure must not
+            # take down the whole message list, only leave rows trace-less.
+            try:
+                traces = await repo.get_turn_traces(db, conversation_id)
+            except Exception:  # noqa: BLE001 — traces are a nice-to-have on top of the messages.
+                logger.warning("get_turn_traces failed; returning messages without traces", exc_info=True)
+                traces = {}
+            return _attach_traces(rows, traces)
     except Exception:  # noqa: BLE001
         logger.warning("get_messages failed", exc_info=True)
         return []

@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
+from backend import main
 from backend.db import repository as repo
 from backend.db.arcade_db import ArcadeClient, database_name_for_user
 from backend.streaming import coalesce_frames, prepare_trace
@@ -302,6 +303,204 @@ def test_prepare_trace_invalid_env_override_falls_back_to_keyword_default(
     envelope = json.loads(json_str)
     assert envelope_truncated is False
     assert envelope["frames"][0]["delta"] == "abcdef"
+
+
+# --------------------------------------------------------------------------- #
+# stream_run wiring: turn_id minting, frame capture, best-effort persistence
+# --------------------------------------------------------------------------- #
+
+
+class StreamFakeDb:
+    """Duck-typed ArcadeClient for a full ``stream_run`` pass: no real DB/network involved.
+
+    Every query returns no rows (so the mode/history/skills/project lookups all fall back to their
+    documented defaults) and every command is recorded but otherwise a no-op.
+    """
+
+    def __init__(self, **_kwargs: Any) -> None:
+        self.commands: list[tuple[str, dict[str, Any]]] = []
+        self.queries: list[tuple[str, dict[str, Any]]] = []
+
+    async def __aenter__(self) -> "StreamFakeDb":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    async def ensure_database(self) -> None:
+        return None
+
+    async def ensure_schema(self) -> None:
+        return None
+
+    async def command(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.commands.append((sql, params or {}))
+        if sql.strip().upper().startswith(("UPDATE", "DELETE")):
+            return [{"count": 1}]
+        return []
+
+    async def query(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.queries.append((sql, params or {}))
+        return []
+
+
+def _patch_stream_run(monkeypatch: pytest.MonkeyPatch, *, custom_output_text: str = "hello world"):
+    """Wire ``main.stream_run`` to a fake DB + a scripted (tool-free) model.
+
+    Returns the list of :class:`StreamFakeDb` instances ``main.ArcadeClient(...)`` produced (one
+    per ``stream_run`` call) so tests can inspect what got written.
+    """
+    from pydantic_ai.models.test import TestModel
+
+    created: list[StreamFakeDb] = []
+
+    def _factory(**kwargs: Any) -> StreamFakeDb:
+        db = StreamFakeDb(**kwargs)
+        created.append(db)
+        return db
+
+    monkeypatch.setattr(main, "ArcadeClient", _factory)
+    monkeypatch.setattr(
+        main,
+        "resolve_model",
+        lambda *_a, **_kw: TestModel(call_tools=[], custom_output_text=custom_output_text),
+    )
+    return created
+
+
+def _spy(monkeypatch: pytest.MonkeyPatch, obj: Any, name: str) -> list[tuple[tuple, dict]]:
+    """Wrap ``obj.name`` (an async function) to record every call while still calling through."""
+    calls: list[tuple[tuple, dict]] = []
+    original = getattr(obj, name)
+
+    async def _wrapper(*args: Any, **kwargs: Any) -> Any:
+        calls.append((args, kwargs))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(obj, name, _wrapper)
+    return calls
+
+
+def test_stream_run_persists_trace_for_completed_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_stream_run(monkeypatch)
+    trace_calls = _spy(monkeypatch, repo, "append_turn_trace")
+    message_calls = _spy(monkeypatch, repo, "append_message")
+
+    async def drive() -> list[dict[str, Any]]:
+        return [item async for item in main.stream_run("hi", user_id="u", conversation_id="c1")]
+
+    frames = asyncio.run(drive())
+
+    assert any(f["type"] == "final" for f in frames)
+    assert len(trace_calls) == 1
+    args, _ = trace_calls[0]
+    _db, conversation_id, turn_id, frames_json = args
+    assert conversation_id == "c1"
+    envelope = json.loads(frames_json)
+    assert any(f.get("type") == "final" for f in envelope["frames"])
+
+    # The assistant Message row persisted by the after-run hook carries the SAME turn_id that
+    # append_turn_trace was called with, so get_messages can join the two.
+    assistant_calls = [
+        (a, kw) for a, kw in message_calls if len(a) > 3 and a[3] == "assistant"
+    ]
+    assert assistant_calls
+    assert assistant_calls[0][1].get("turn_id") == turn_id
+
+
+def test_stream_run_aborted_turn_does_not_persist_trace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Closing the generator early (client abort) must not persist a partial trace."""
+    _patch_stream_run(monkeypatch)
+    trace_calls = _spy(monkeypatch, repo, "append_turn_trace")
+
+    async def drive() -> None:
+        agen = main.stream_run("hi", user_id="u", conversation_id="c1")
+        try:
+            first = await agen.__anext__()
+            assert first["type"] in ("thinking", "text")
+        finally:
+            await agen.aclose()
+
+    asyncio.run(drive())
+    assert trace_calls == []
+
+
+def test_stream_run_tolerates_trace_persistence_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A raising append_turn_trace must not break or drop frames from the live stream."""
+    _patch_stream_run(monkeypatch)
+
+    async def _boom(*_a: Any, **_kw: Any) -> None:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(repo, "append_turn_trace", _boom)
+
+    async def drive() -> list[dict[str, Any]]:
+        return [item async for item in main.stream_run("hi", user_id="u", conversation_id="c1")]
+
+    frames = asyncio.run(drive())
+    assert frames  # the stream still yielded its frames...
+    assert frames[-1] == {"type": "final", "text": "hello world"}  # ...ending normally with `final`.
+
+
+# --------------------------------------------------------------------------- #
+# get_messages: attaching stored traces to assistant rows (pure helper)
+# --------------------------------------------------------------------------- #
+
+
+def test_attach_traces_attaches_to_matching_assistant_row() -> None:
+    from backend.api import _attach_traces
+
+    rows = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "turn_id": "t1"},
+    ]
+    traces = {"t1": [{"type": "final", "text": "hello"}]}
+    result = _attach_traces(rows, traces)
+    assert result[1]["trace"] == [{"type": "final", "text": "hello"}]
+    assert "trace" not in result[0]
+    assert traces == {}  # consumed
+
+
+def test_attach_traces_only_attaches_to_last_assistant_row_of_a_turn() -> None:
+    from backend.api import _attach_traces
+
+    rows = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "partial", "turn_id": "t1"},
+        {"role": "assistant", "content": "final answer", "turn_id": "t1"},
+    ]
+    traces = {"t1": [{"type": "final", "text": "final answer"}]}
+    result = _attach_traces(rows, traces)
+    assert "trace" not in result[1]
+    assert result[2]["trace"] == [{"type": "final", "text": "final answer"}]
+
+
+def test_attach_traces_leaves_rows_without_a_matching_turn_untouched() -> None:
+    from backend.api import _attach_traces
+
+    rows = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello", "turn_id": None},
+        {"role": "assistant", "content": "hi again", "turn_id": "unknown-turn"},
+    ]
+    result = _attach_traces(rows, {})
+    assert all("trace" not in row for row in result)
+
+
+def test_attach_traces_handles_multiple_turns_independently() -> None:
+    from backend.api import _attach_traces
+
+    rows = [
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "content": "a1", "turn_id": "t1"},
+        {"role": "user", "content": "q2"},
+        {"role": "assistant", "content": "a2", "turn_id": "t2"},
+    ]
+    traces = {"t1": [{"type": "final", "text": "a1"}], "t2": [{"type": "final", "text": "a2"}]}
+    result = _attach_traces(rows, traces)
+    assert result[1]["trace"] == [{"type": "final", "text": "a1"}]
+    assert result[3]["trace"] == [{"type": "final", "text": "a2"}]
+    assert traces == {}
 
 
 # --------------------------------------------------------------------------- #

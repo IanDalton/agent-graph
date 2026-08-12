@@ -266,6 +266,10 @@ async def _persist_turn(ctx: RunContext[GraphDependencies], *, result: AgentRunR
                         # Files uploaded this turn (persisted as Documents by stream_run) so a
                         # reloaded user bubble can re-open them; None for a text-only turn.
                         attachments=getattr(deps, "uploaded_attachments", None) or None,
+                        # Stamps the row with this streamed turn's id so the reload path can join
+                        # the TurnTrace (see get_messages' trace-attach logic). None outside
+                        # stream_run (e.g. CLI runs).
+                        turn_id=getattr(deps, "turn_id", None),
                     ),
                     what="append_user_message",
                 )
@@ -275,6 +279,7 @@ async def _persist_turn(ctx: RunContext[GraphDependencies], *, result: AgentRunR
                     repo.append_message(
                         deps.db, deps.user_id, deps.conversation_id, "assistant", content,
                         embedding=await _embed(ctx, content),
+                        turn_id=getattr(deps, "turn_id", None),
                     ),
                     what="append_assistant_message",
                 )
