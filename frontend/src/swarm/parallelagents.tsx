@@ -4,6 +4,7 @@ import { Check, ChevronRight, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Markdown } from "@/components/markdown";
+import { DocumentCard, SkillChip } from "@/components/chatbubble";
 import { useApp } from "@/state/appcontext";
 import type { AgentRef, ChatMessage, Step } from "@/types";
 import { AgentBubble } from "./agentbubble";
@@ -107,12 +108,19 @@ function finalReport(lane: AgentLane): Extract<Step, { kind: "agent_text" }> | n
   return null;
 }
 
-/** One collapsed-phase row: colour dot, name, tool count, running/done indicator, plus the lane's
- *  final report (the user-meaningful output) rendered below the strip. */
+/** One collapsed-phase row: colour dot, name, tool count, running/done indicator, plus everything
+ *  the plan guarantees stays visible without expanding — the lane's skill chips, document cards,
+ *  and final report (agent_text) — rendered below the strip. */
 function LaneSummaryRow({ lane, running }: { lane: AgentLane; running: boolean }) {
   const color = colorForAgent(lane.agent.agentId);
   const tools = toolCount(lane.steps);
   const report = finalReport(lane);
+  const skills = lane.steps.filter(
+    (s): s is Extract<Step, { kind: "skill" }> => s.kind === "skill"
+  );
+  const documents = lane.steps.filter(
+    (s): s is Extract<Step, { kind: "document" }> => s.kind === "document"
+  );
   return (
     <div className="space-y-1">
       <div className="flex items-center gap-2 rounded-md border border-white/5 bg-slate-900/30 px-2.5 py-1.5 text-xs">
@@ -133,6 +141,16 @@ function LaneSummaryRow({ lane, running }: { lane: AgentLane; running: boolean }
           )}
         </span>
       </div>
+      {skills.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {skills.map((s) => (
+            <SkillChip key={s.id} step={s} />
+          ))}
+        </div>
+      )}
+      {documents.map((d) => (
+        <DocumentCard key={d.id} step={d} />
+      ))}
       {report && (
         <div className="prose prose-invert prose-sm max-w-none rounded-lg border border-white/10 bg-slate-900/40 px-2.5 py-2 text-xs">
           <Markdown>{report.text}</Markdown>
