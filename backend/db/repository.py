@@ -149,6 +149,7 @@ async def append_message(
     content: str,
     embedding: list[float] | None = None,
     attachments: list[dict[str, Any]] | None = None,
+    turn_id: str | None = None,
 ) -> None:
     """Persist a single message and link it to its conversation.
 
@@ -160,6 +161,9 @@ async def append_message(
     ``[{document_id, filename, mime_type}]`` — stored as a JSON string so a reloaded bubble can
     re-open them (the file bodies live in their own Document vertices). Omitted for a text-only
     message.
+
+    ``turn_id`` stamps the turn that produced this message so the reload path can join the
+    TurnTrace.
     """
     message_id = _new_id()
     set_clause = (
@@ -180,6 +184,9 @@ async def append_message(
     if attachments:
         set_clause += ", attachments = :att"
         params["att"] = json.dumps(attachments)
+    if turn_id is not None:
+        set_clause += ", turn_id = :tid"
+        params["tid"] = turn_id
     created = await db.command(f"CREATE VERTEX Message SET {set_clause}", params)
     rid = _created_rid(created)
     edge_params: dict[str, Any] = {"cid": conversation_id}
@@ -204,7 +211,7 @@ async def get_recent_messages(
     files, an ``attachments`` list (parsed from its stored JSON; absent/empty otherwise).
     """
     rows = await db.query(
-        "SELECT role, content, created_at, attachments FROM Message "
+        "SELECT role, content, created_at, attachments, turn_id FROM Message "
         "WHERE conversation_id = :cid ORDER BY created_at DESC LIMIT :limit",
         {"cid": conversation_id, "limit": limit},
     )
@@ -459,13 +466,13 @@ async def set_conversation_pinned(db: ArcadeClient, conversation_id: str, pinned
 async def delete_conversation(db: ArcadeClient, user_id: str, conversation_id: str) -> None:
     """Permanently delete a conversation and all of its children, if it belongs to ``user_id``.
 
-    Cascades: the conversation's Messages, RunMessages, conversation-scoped Documents and LogEntries
-    are deleted first (their HAS_* edges go with them via ``DELETE VERTEX``), then the Conversation
-    vertex itself. Project- and global-scoped documents have no ``conversation_id`` and are left
-    untouched. Best-effort per child set — a failure deleting one set must not strand the rest, so
-    callers wrap this tolerantly.
+    Cascades: the conversation's Messages, RunMessages, TurnTraces, conversation-scoped Documents
+    and LogEntries are deleted first (their HAS_* edges go with them via ``DELETE VERTEX``), then
+    the Conversation vertex itself. Project- and global-scoped documents have no ``conversation_id``
+    and are left untouched. Best-effort per child set — a failure deleting one set must not strand
+    the rest, so callers wrap this tolerantly.
     """
-    for child in ("Message", "RunMessages", "Document", "LogEntry"):
+    for child in ("Message", "RunMessages", "TurnTrace", "Document", "LogEntry"):
         await db.command(
             f"DELETE VERTEX FROM (SELECT FROM {child} WHERE conversation_id = :cid)",
             {"cid": conversation_id},
@@ -733,6 +740,78 @@ async def get_run_history(
         {"cid": conversation_id, "limit": limit},
     )
     return list(reversed(rows))
+
+
+async def append_turn_trace(
+    db: ArcadeClient,
+    conversation_id: str,
+    turn_id: str,
+    frames_json: str,
+) -> None:
+    """Persist one completed turn's stream trace so the web UI can replay it after reload.
+
+    ``frames_json`` is the JSON-serialized envelope of the turn's stream frames (thinking/
+    tool_call/tool_result/text/…), stored verbatim. Mirrors :func:`append_run_messages` — a
+    TurnTrace vertex is created and linked to the Conversation the same way a RunMessages vertex is.
+    """
+    trace_id = _new_id()
+    created = await db.command(
+        "CREATE VERTEX TurnTrace SET trace_id = :tid, conversation_id = :cid, "
+        "turn_id = :turnid, frames = :frames, created_at = :ts",
+        {"tid": trace_id, "cid": conversation_id, "turnid": turn_id, "frames": frames_json, "ts": _now()},
+    )
+    new_rid = _created_rid(created)
+    edge_params: dict[str, Any] = {"cid": conversation_id}
+    if new_rid is None:
+        edge_params["tid"] = trace_id
+    await db.command(
+        "CREATE EDGE HAS_TURN_TRACE "
+        "FROM (SELECT FROM Conversation WHERE conversation_id = :cid) "
+        f"TO {new_rid or '(SELECT FROM TurnTrace WHERE trace_id = :tid)'}",
+        edge_params,
+    )
+
+
+async def get_turn_traces(
+    db: ArcadeClient,
+    conversation_id: str,
+    limit: int = 20,
+) -> dict[str, list[Any]]:
+    """Return the most recent turns' stream frames, keyed by ``turn_id``.
+
+    Each row's ``frames`` is the JSON envelope written by :func:`append_turn_trace` —
+    ``{"version": 1, "truncated": bool, "frames": [...]}``. Parsed tolerantly, mirroring
+    ``_to_message_history``'s contract: a corrupt/unparseable blob, or one whose envelope isn't a
+    dict with a ``frames`` list, is skipped with a warning rather than raising. Rows without a
+    ``turn_id`` are skipped too.
+    """
+    rows = await db.query(
+        "SELECT turn_id, frames FROM TurnTrace "
+        "WHERE conversation_id = :cid ORDER BY created_at DESC LIMIT :limit",
+        {"cid": conversation_id, "limit": limit},
+    )
+    result: dict[str, list[Any]] = {}
+    for row in rows:
+        turn_id = row.get("turn_id")
+        if not turn_id:
+            continue
+        raw = row.get("frames")
+        if not raw:
+            continue
+        try:
+            envelope = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            logger.warning("skipping unparseable turn-trace blob for turn_id=%s", turn_id, exc_info=True)
+            continue
+        if not isinstance(envelope, dict):
+            logger.warning("skipping turn-trace envelope that isn't a dict for turn_id=%s", turn_id)
+            continue
+        frames = envelope.get("frames")
+        if not isinstance(frames, list):
+            logger.warning("skipping turn-trace envelope with no frames list for turn_id=%s", turn_id)
+            continue
+        result[turn_id] = frames
+    return result
 
 
 async def store_fact(

@@ -196,6 +196,10 @@ class ArcadeClient:
             # One vertex per run: the serialized Pydantic AI messages (tool calls + returns
             # included) for faithful conversation replay. See repository.append_run_messages.
             "CREATE VERTEX TYPE RunMessages IF NOT EXISTS",
+            # One vertex per completed assistant turn: the JSON frames of its stream (thinking/
+            # tool_call/tool_result/text/…), joined to Message rows via turn_id, so the web UI can
+            # replay a turn's full agent activity after reload. See repository.append_turn_trace.
+            "CREATE VERTEX TYPE TurnTrace IF NOT EXISTS",
             "CREATE VERTEX TYPE Fact IF NOT EXISTS",
             "CREATE VERTEX TYPE LogEntry IF NOT EXISTS",
             # Agent-authored documents (reports, notes, code listings) surfaced in the web UI's
@@ -228,6 +232,8 @@ class ArcadeClient:
             "CREATE EDGE TYPE HAS_CONVERSATION IF NOT EXISTS",
             "CREATE EDGE TYPE HAS_MESSAGE IF NOT EXISTS",
             "CREATE EDGE TYPE HAS_RUN_MESSAGES IF NOT EXISTS",
+            # Links the Conversation to its per-turn stream traces.
+            "CREATE EDGE TYPE HAS_TURN_TRACE IF NOT EXISTS",
             "CREATE EDGE TYPE KNOWS IF NOT EXISTS",
             "CREATE EDGE TYPE LOGGED IF NOT EXISTS",
             "CREATE EDGE TYPE HAS_DOCUMENT IF NOT EXISTS",
@@ -260,6 +266,14 @@ class ArcadeClient:
             "CREATE INDEX IF NOT EXISTS ON RunMessages (run_id) UNIQUE",
             "CREATE PROPERTY RunMessages.conversation_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON RunMessages (conversation_id) NOTUNIQUE",
+            "CREATE PROPERTY TurnTrace.trace_id IF NOT EXISTS STRING",
+            "CREATE INDEX IF NOT EXISTS ON TurnTrace (trace_id) UNIQUE",
+            "CREATE PROPERTY TurnTrace.conversation_id IF NOT EXISTS STRING",
+            "CREATE INDEX IF NOT EXISTS ON TurnTrace (conversation_id) NOTUNIQUE",
+            "CREATE PROPERTY TurnTrace.turn_id IF NOT EXISTS STRING",
+            "CREATE INDEX IF NOT EXISTS ON TurnTrace (turn_id) NOTUNIQUE",
+            "CREATE PROPERTY TurnTrace.frames IF NOT EXISTS STRING",
+            "CREATE PROPERTY TurnTrace.created_at IF NOT EXISTS STRING",
             "CREATE PROPERTY Fact.fact_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON Fact (fact_id) UNIQUE",
             "CREATE PROPERTY LogEntry.log_id IF NOT EXISTS STRING",
@@ -304,6 +318,9 @@ class ArcadeClient:
             "CREATE INDEX IF NOT EXISTS ON Message (conversation_id) NOTUNIQUE",
             "CREATE PROPERTY Message.user_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON Message (user_id) NOTUNIQUE",
+            # Stamps the turn that produced this message so the reload path can join the TurnTrace.
+            # No index: only ever looked up via the owning Message row, never queried on its own.
+            "CREATE PROPERTY Message.turn_id IF NOT EXISTS STRING",
             "CREATE PROPERTY Fact.user_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON Fact (user_id) NOTUNIQUE",
             # Whether a fact is included in the agent's per-turn context. Default-true semantics:

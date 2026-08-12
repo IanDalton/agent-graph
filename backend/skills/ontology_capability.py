@@ -57,7 +57,7 @@ logger = logging.getLogger("agent_graph.ontology")
 _PROTECTED_VERTEX_TYPES = frozenset(
     {
         "User", "Conversation", "Message", "Fact", "LogEntry", "RunMessages", "Document",
-        "AgentSpec", "Skill",
+        "AgentSpec", "Skill", "TurnTrace",
         # Knowledge-base page hierarchy (Document subtypes managed by backend.kb_compiler).
         "KbSource", "KbPage", "KbSummary", "KbConcept", "KbEntity", "KbExploration", "KbIndex",
     }
@@ -68,6 +68,7 @@ _PROTECTED_EDGE_TYPES = frozenset(
         "HAS_CONVERSATION",
         "HAS_MESSAGE",
         "HAS_RUN_MESSAGES",
+        "HAS_TURN_TRACE",
         "KNOWS",
         "LOGGED",
         "HAS_NODE",
