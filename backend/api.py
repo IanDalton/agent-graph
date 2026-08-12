@@ -18,7 +18,7 @@ import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal
 
 import re
 
@@ -27,8 +27,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 
 from backend import kb_compiler, main, marketplace, summarization, uploads
+from backend.reasoning_split import ReasoningSplitter
+from backend.skills.copilot_capability import CopilotDeps, build_copilot_agent
+from backend.streaming import flush_splitter, map_stream_event
 from backend.models import capabilities as model_capabilities
 from backend.models import downloads as model_downloads
 from backend.models import hardware as hw_models
@@ -64,6 +68,7 @@ from backend.model_selection import (
     available_models,
     context_window_for,
     default_model_label,
+    resolve_model,
 )
 from backend.token_count import count_tokens
 
@@ -1081,6 +1086,120 @@ async def chat_stream(body: ChatRequest) -> StreamingResponse:
                 yield _sse(event)
         except Exception as exc:  # noqa: BLE001 — surface the failure to the client, don't 500 mid-stream.
             logger.error("chat stream failed: %s: %s", type(exc).__name__, exc)
+            yield _sse({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# --------------------------------------------------------------------- roster copilot
+
+
+class CopilotMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class CopilotChatRequest(BaseModel):
+    user_id: str = "default"
+    messages: list[CopilotMessage]
+    model: str | None = None
+    effort: str | None = None
+
+
+def _copilot_message_history(messages: list[CopilotMessage]) -> list[ModelMessage]:
+    """Turn plain role/content pairs into Pydantic AI history (plain text parts only).
+
+    Mirrors the shape ``main._to_message_history`` reloads (a ``ModelRequest``/``ModelResponse``
+    per turn), but built fresh from the request body each call instead of deserialized run
+    blobs — this endpoint is stateless and keeps no server-side history.
+    """
+    history: list[ModelMessage] = []
+    for msg in messages:
+        if msg.role == "user":
+            history.append(ModelRequest(parts=[UserPromptPart(content=msg.content)]))
+        else:
+            history.append(ModelResponse(parts=[TextPart(content=msg.content)]))
+    return history
+
+
+@app.post("/api/copilot/stream")
+async def copilot_stream(body: CopilotChatRequest) -> StreamingResponse:
+    """Stream one STATELESS roster-copilot turn as Server-Sent Events.
+
+    Unlike ``/api/chat/stream`` this endpoint persists nothing: no conversation, no messages, no
+    run history. The caller resends the full transcript (``body.messages``) each call; the last
+    message must be the user's new prompt, and any earlier ones become ``message_history``. The
+    roster/tool-groups/skill-library snapshot handed to :func:`build_copilot_agent` is read fresh
+    from the DB each call, tolerantly (same "failure -> []" pattern as ``get_messages``) so a DB
+    hiccup degrades to an empty roster instead of a 500.
+
+    Event mapping mirrors ``main.stream_run``'s ``_emit_parent`` (via the shared
+    :func:`backend.streaming.map_stream_event`/:func:`flush_splitter`), but inlined here directly
+    against the response generator instead of a queue — there's no sink and no sub-agents to
+    interleave in this endpoint.
+    """
+    if not body.messages or body.messages[-1].role != "user":
+        raise HTTPException(status_code=400, detail="messages must end with a user message")
+
+    async def event_source() -> AsyncIterator[str]:
+        try:
+            try:
+                async with _client_for(body.user_id) as db:
+                    agents = await repo.list_agent_specs(db, body.user_id)
+            except Exception:  # noqa: BLE001 — tolerant, same pattern as get_messages.
+                logger.warning("copilot roster lookup failed", exc_info=True)
+                agents = []
+            try:
+                async with _client_for(body.user_id) as db:
+                    skills = await repo.list_skills(db, body.user_id)
+            except Exception:  # noqa: BLE001 — tolerant, same pattern as get_messages.
+                logger.warning("copilot skills lookup failed", exc_info=True)
+                skills = []
+
+            *history_messages, last_message = body.messages
+            history = _copilot_message_history(history_messages)
+
+            agent = build_copilot_agent(
+                resolve_model(body.model),
+                agents=agents,
+                tool_groups=TOOL_GROUPS,
+                skills=skills,
+                effort=body.effort,
+            )
+            deps = CopilotDeps(agents=agents, tool_groups=TOOL_GROUPS, skills=skills)
+
+            final_text = ""
+            splitter = ReasoningSplitter()
+            pending: list[dict[str, Any]] = []
+
+            def _route(channel: str, text: str) -> None:
+                nonlocal final_text
+                if not text:
+                    return
+                if channel == "text":
+                    final_text += text
+                pending.append({"type": channel, "delta": text})
+
+            async with agent.run_stream_events(
+                last_message.content, deps=deps, message_history=history
+            ) as stream:
+                async for event in stream:
+                    map_stream_event(
+                        event, splitter=splitter, emit=pending.append, route=_route, skill_frame=None
+                    )
+                    while pending:
+                        yield _sse(pending.pop(0))
+            flush_splitter(splitter, _route)
+            while pending:
+                yield _sse(pending.pop(0))
+
+            yield _sse({"type": "final", "text": final_text})
+        except Exception as exc:  # noqa: BLE001 — surface the failure, don't drop the stream.
+            logger.error("copilot stream failed: %s: %s", type(exc).__name__, exc)
             yield _sse({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
 
     return StreamingResponse(
