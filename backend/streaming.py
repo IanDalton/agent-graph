@@ -14,6 +14,8 @@ imported by :mod:`backend.skills.skill_capability` without a cycle.
 
 from __future__ import annotations
 
+import json
+import os
 from typing import Any, Callable, Iterator
 
 from pydantic_ai.messages import (
@@ -136,6 +138,115 @@ def _documents_of(value: Any) -> list[Any]:
     """The ``documents`` list of a result (model or dict), or ``[]``."""
     docs = value.get("documents") if isinstance(value, dict) else getattr(value, "documents", None)
     return list(docs or [])
+
+
+_TRUNCATION_MARKER = "…[truncated]"
+
+
+def coalesce_frames(frames: list[dict]) -> list[dict]:
+    """Merge contiguous ``thinking``/``text`` frames from the same producing instance.
+
+    Single pass, order preserved. The input list and its dicts are never mutated: the result is
+    a new list, and any merged frame is a new dict (unmerged frames pass through untouched).
+
+    A frame merges into the previous *output* frame iff both share the same ``type`` and that
+    type is ``"thinking"`` or ``"text"``, and their ``(agent_id, instance_id)`` pairs match — the
+    same rule the frontend uses to coalesce streamed deltas into one UI step, so storage-side
+    coalescing stays lossless with respect to the reduced UI state. Merging concatenates
+    ``delta`` strings (a missing ``delta`` counts as ``""``) and keeps the first frame's other
+    keys. A ``thinking``/``text`` pair never merges with each other, same-type frames from
+    different instances never merge, and any intervening non-mergeable frame (e.g. a tool_call)
+    breaks contiguity.
+    """
+    result: list[dict] = []
+    for frame in frames:
+        if result:
+            prev = result[-1]
+            ftype = frame.get("type")
+            if (
+                ftype in ("thinking", "text")
+                and ftype == prev.get("type")
+                and (frame.get("agent_id"), frame.get("instance_id"))
+                == (prev.get("agent_id"), prev.get("instance_id"))
+            ):
+                merged = dict(prev)
+                merged["delta"] = (prev.get("delta") or "") + (frame.get("delta") or "")
+                result[-1] = merged
+                continue
+        result.append(frame)
+    return result
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read an int env override, falling back to ``default`` when unset or unparsable."""
+    raw = os.environ.get(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def prepare_trace(
+    frames: list[dict],
+    *,
+    tool_result_max_chars: int = 20_000,
+    delta_max_chars: int = 100_000,
+    max_bytes: int = 2_000_000,
+) -> tuple[str, bool]:
+    """Reduce a turn's raw stream frames to the compact JSON envelope stored on ``TurnTrace``.
+
+    Pipeline: :func:`coalesce_frames`, then a per-frame trim (oversized ``tool_result.content``
+    or ``thinking``/``text.delta`` gets truncated with a trailing marker and the frame is stamped
+    ``truncated: True``), then the envelope ``{"version": 1, "truncated": ..., "frames": [...]}``
+    is serialized. If the serialized envelope still exceeds ``max_bytes``, every ``thinking``
+    frame's ``delta`` is blanked (stamped ``truncated: True``) and the envelope is re-serialized
+    — best-effort: if it is *still* over the cap, it is returned anyway. Neither the input list
+    nor its frame dicts are mutated; every frame that reaches the envelope is a copy.
+
+    The three limits default to the keyword values but are overridable per call via
+    ``TURN_TRACE_TOOL_RESULT_MAX_CHARS`` / ``TURN_TRACE_DELTA_MAX_CHARS`` / ``TURN_TRACE_MAX_BYTES``,
+    read from the environment at call time (not import time); an invalid/unset override falls
+    back to the keyword default.
+
+    Returns ``(json_str, envelope_truncated)``.
+    """
+    tool_result_max_chars = _env_int("TURN_TRACE_TOOL_RESULT_MAX_CHARS", tool_result_max_chars)
+    delta_max_chars = _env_int("TURN_TRACE_DELTA_MAX_CHARS", delta_max_chars)
+    max_bytes = _env_int("TURN_TRACE_MAX_BYTES", max_bytes)
+
+    truncated = False
+    trimmed: list[dict] = []
+    for frame in coalesce_frames(frames):
+        frame = dict(frame)
+        ftype = frame.get("type")
+        if ftype == "tool_result":
+            content = frame.get("content")
+            text = content if isinstance(content, str) else json.dumps(content, default=str)
+            if len(text) > tool_result_max_chars:
+                frame["content"] = text[:tool_result_max_chars] + _TRUNCATION_MARKER
+                frame["truncated"] = True
+                truncated = True
+        elif ftype in ("thinking", "text"):
+            delta = frame.get("delta")
+            if isinstance(delta, str) and len(delta) > delta_max_chars:
+                frame["delta"] = delta[:delta_max_chars] + _TRUNCATION_MARKER
+                frame["truncated"] = True
+                truncated = True
+        trimmed.append(frame)
+
+    envelope: dict[str, Any] = {"version": 1, "truncated": truncated, "frames": trimmed}
+    serialized = json.dumps(envelope, default=str)
+    if len(serialized.encode("utf-8")) > max_bytes:
+        for frame in trimmed:
+            if frame.get("type") == "thinking":
+                frame["delta"] = ""
+                frame["truncated"] = True
+        envelope["truncated"] = True
+        serialized = json.dumps(envelope, default=str)
+
+    return serialized, bool(envelope["truncated"])
 
 
 def iter_result_documents(

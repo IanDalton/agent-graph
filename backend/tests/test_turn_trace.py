@@ -16,6 +16,7 @@ import pytest
 
 from backend.db import repository as repo
 from backend.db.arcade_db import ArcadeClient, database_name_for_user
+from backend.streaming import coalesce_frames, prepare_trace
 
 
 class FakeDb:
@@ -106,6 +107,201 @@ def test_delete_conversation_cascades_turn_trace() -> None:
     asyncio.run(repo.delete_conversation(db, "u", "c1"))
     deleted = [s for s, _ in db.commands if s.startswith("DELETE VERTEX")]
     assert any("FROM TurnTrace" in s for s in deleted)
+
+
+# --------------------------------------------------------------------------- #
+# coalesce_frames
+# --------------------------------------------------------------------------- #
+
+
+def test_coalesce_merges_contiguous_orchestrator_thinking_deltas() -> None:
+    frames = [
+        {"type": "thinking", "delta": "Hel"},
+        {"type": "thinking", "delta": "lo, "},
+        {"type": "thinking", "delta": "world"},
+    ]
+    result = coalesce_frames(frames)
+    assert result == [{"type": "thinking", "delta": "Hello, world"}]
+
+
+def test_coalesce_thinking_then_text_never_merge() -> None:
+    frames = [
+        {"type": "thinking", "delta": "hmm"},
+        {"type": "text", "delta": "answer"},
+    ]
+    result = coalesce_frames(frames)
+    assert result == frames
+
+
+def test_coalesce_same_type_different_instance_never_merges() -> None:
+    frames = [
+        {"type": "text", "delta": "a", "agent_id": "a1", "instance_id": "i1"},
+        {"type": "text", "delta": "b", "agent_id": "a1", "instance_id": "i2"},
+    ]
+    result = coalesce_frames(frames)
+    assert result == frames
+
+
+def test_coalesce_tool_call_between_text_frames_prevents_merge() -> None:
+    frames = [
+        {"type": "text", "delta": "before"},
+        {"type": "tool_call", "tool_name": "search_memory", "tool_call_id": "1", "args": {}},
+        {"type": "text", "delta": "after"},
+    ]
+    result = coalesce_frames(frames)
+    assert result == frames
+
+
+def test_coalesce_preserves_order_with_mixed_frames() -> None:
+    frames = [
+        {"type": "text", "delta": "a"},
+        {"type": "text", "delta": "b"},
+        {"type": "tool_call", "tool_name": "x", "tool_call_id": "1", "args": {}},
+        {"type": "tool_result", "tool_name": "x", "tool_call_id": "1", "content": "ok"},
+        {"type": "thinking", "delta": "c"},
+        {"type": "thinking", "delta": "d"},
+        {"type": "final", "text": "done"},
+    ]
+    result = coalesce_frames(frames)
+    assert result == [
+        {"type": "text", "delta": "ab"},
+        {"type": "tool_call", "tool_name": "x", "tool_call_id": "1", "args": {}},
+        {"type": "tool_result", "tool_name": "x", "tool_call_id": "1", "content": "ok"},
+        {"type": "thinking", "delta": "cd"},
+        {"type": "final", "text": "done"},
+    ]
+
+
+def test_coalesce_merges_missing_delta_as_empty_string() -> None:
+    frames = [
+        {"type": "thinking"},
+        {"type": "thinking", "delta": "x"},
+    ]
+    result = coalesce_frames(frames)
+    assert result == [{"type": "thinking", "delta": "x"}]
+
+
+def test_coalesce_does_not_mutate_input() -> None:
+    frames = [
+        {"type": "thinking", "delta": "a"},
+        {"type": "thinking", "delta": "b"},
+    ]
+    original = [dict(f) for f in frames]
+    coalesce_frames(frames)
+    assert frames == original
+
+
+def test_coalesce_merged_output_frame_is_new_dict_not_input_alias() -> None:
+    frames = [
+        {"type": "thinking", "delta": "a"},
+        {"type": "thinking", "delta": "b"},
+    ]
+    result = coalesce_frames(frames)
+    result[0]["delta"] = "mutated"
+    assert frames[0]["delta"] == "a"
+
+
+# --------------------------------------------------------------------------- #
+# prepare_trace
+# --------------------------------------------------------------------------- #
+
+
+def test_prepare_trace_small_input_round_trips() -> None:
+    frames = [
+        {"type": "thinking", "delta": "thinking..."},
+        {"type": "text", "delta": "hello"},
+        {"type": "tool_call", "tool_name": "search_memory", "tool_call_id": "1", "args": {"q": "x"}},
+        {"type": "tool_result", "tool_name": "search_memory", "tool_call_id": "1", "content": {"hits": []}},
+        {"type": "final", "text": "hello"},
+    ]
+    json_str, envelope_truncated = prepare_trace(frames)
+    envelope = json.loads(json_str)
+    assert envelope["version"] == 1
+    assert envelope["truncated"] is False
+    assert envelope_truncated is False
+    assert envelope["frames"] == frames
+
+
+def test_prepare_trace_truncates_oversized_tool_result_content() -> None:
+    big_content = "x" * 100
+    frames = [{"type": "tool_result", "tool_name": "t", "tool_call_id": "1", "content": big_content}]
+    json_str, envelope_truncated = prepare_trace(frames, tool_result_max_chars=10)
+    envelope = json.loads(json_str)
+    assert envelope["truncated"] is True
+    assert envelope_truncated is True
+    frame = envelope["frames"][0]
+    assert frame["truncated"] is True
+    assert frame["content"] == ("x" * 10) + "…[truncated]"
+
+
+def test_prepare_trace_truncates_oversized_non_str_tool_result_content() -> None:
+    frames = [{"type": "tool_result", "tool_name": "t", "tool_call_id": "1", "content": {"a": "y" * 100}}]
+    json_str, envelope_truncated = prepare_trace(frames, tool_result_max_chars=10)
+    envelope = json.loads(json_str)
+    assert envelope_truncated is True
+    frame = envelope["frames"][0]
+    assert frame["truncated"] is True
+    assert isinstance(frame["content"], str)
+    assert frame["content"].endswith("…[truncated]")
+
+
+def test_prepare_trace_truncates_oversized_delta() -> None:
+    frames = [{"type": "text", "delta": "y" * 50}]
+    json_str, envelope_truncated = prepare_trace(frames, delta_max_chars=5)
+    envelope = json.loads(json_str)
+    assert envelope_truncated is True
+    frame = envelope["frames"][0]
+    assert frame["truncated"] is True
+    assert frame["delta"] == ("y" * 5) + "…[truncated]"
+
+
+def test_prepare_trace_over_max_bytes_blanks_thinking_deltas_keeps_others() -> None:
+    frames = [
+        {"type": "thinking", "delta": "t" * 1000},
+        {"type": "text", "delta": "keep me"},
+        {"type": "tool_result", "tool_name": "t", "tool_call_id": "1", "content": "keep too"},
+    ]
+    json_str, envelope_truncated = prepare_trace(frames, max_bytes=50)
+    envelope = json.loads(json_str)
+    assert envelope["truncated"] is True
+    assert envelope_truncated is True
+    thinking_frame = next(f for f in envelope["frames"] if f["type"] == "thinking")
+    assert thinking_frame["delta"] == ""
+    assert thinking_frame["truncated"] is True
+    text_frame = next(f for f in envelope["frames"] if f["type"] == "text")
+    assert text_frame["delta"] == "keep me"
+    tool_frame = next(f for f in envelope["frames"] if f["type"] == "tool_result")
+    assert tool_frame["content"] == "keep too"
+
+
+def test_prepare_trace_does_not_mutate_input_frames() -> None:
+    frames = [
+        {"type": "thinking", "delta": "a"},
+        {"type": "tool_result", "tool_name": "t", "tool_call_id": "1", "content": "b" * 100},
+    ]
+    original = [dict(f) for f in frames]
+    prepare_trace(frames, tool_result_max_chars=5)
+    assert frames == original
+
+
+def test_prepare_trace_env_overrides_respected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TURN_TRACE_DELTA_MAX_CHARS", "3")
+    frames = [{"type": "text", "delta": "abcdef"}]
+    json_str, envelope_truncated = prepare_trace(frames)
+    envelope = json.loads(json_str)
+    assert envelope_truncated is True
+    assert envelope["frames"][0]["delta"] == "abc…[truncated]"
+
+
+def test_prepare_trace_invalid_env_override_falls_back_to_keyword_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TURN_TRACE_DELTA_MAX_CHARS", "not-a-number")
+    frames = [{"type": "text", "delta": "abcdef"}]
+    json_str, envelope_truncated = prepare_trace(frames, delta_max_chars=1000)
+    envelope = json.loads(json_str)
+    assert envelope_truncated is False
+    assert envelope["frames"][0]["delta"] == "abcdef"
 
 
 # --------------------------------------------------------------------------- #
