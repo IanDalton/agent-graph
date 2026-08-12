@@ -3,6 +3,8 @@ import ReactFlow, {
   Background,
   Controls,
   MarkerType,
+  useEdgesState,
+  useNodesState,
   type Connection,
   type Edge,
   type Node,
@@ -71,6 +73,11 @@ function orchestratorNode(): Node {
     id: ORCHESTRATOR_NODE_ID,
     position: { x: 0, y: 0 },
     connectable: false,
+    // Never a real deletion target (it isn't a persisted agent) — and, more importantly, this
+    // blocks ReactFlow's Delete-key handling from removing it (and mass-revoking its edges) the
+    // moment node selection actually works (see the `deletable: false` note below).
+    deletable: false,
+    draggable: false,
     data: {
       label: (
         <div className="text-center leading-tight">
@@ -118,7 +125,7 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
 
   const activity = useMemo(() => aggregateSwarmFlow(swarmFlow), [swarmFlow]);
 
-  const nodes: Node[] = useMemo(
+  const derivedNodes: Node[] = useMemo(
     () => [
       orchestratorNode(),
       ...agents.map((a) => ({
@@ -126,12 +133,16 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
         position: positions.get(a.agent_id) ?? { x: 0, y: 0 },
         data: { label: <RosterNodeLabel agent={a} activity={activity.get(a.agent_id)} /> },
         style: nodeStyle(colorForAgent(a.agent_id).hsl, selectedId === a.agent_id),
+        // Never a real deletion target here — agent removal only happens through the sheet's
+        // confirm-gated Delete button (removeAgent), never via ReactFlow's Delete-key node removal
+        // (which has no confirm and would silently drop every edge touching the node).
+        deletable: false,
       })),
     ],
     [agents, positions, activity, selectedId]
   );
 
-  const edges: Edge[] = useMemo(
+  const derivedEdges: Edge[] = useMemo(
     () =>
       rosterEdges(agents).map((e) => ({
         id: e.id,
@@ -142,6 +153,21 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
       })),
     [agents]
   );
+
+  // ReactFlow must be given real, state-held nodes/edges (via useNodesState/useEdgesState) wired to
+  // onNodesChange/onEdgesChange — a fully "controlled" nodes/edges pair with no change handlers
+  // drops edge-click selection in v11, which silently breaks two things: the Delete key never fires
+  // onEdgesDelete (the spec's "select an edge, press Delete to revoke" is unreachable), and node
+  // dragging has no live visual feedback (position changes never reach local state mid-drag). These
+  // two hooks own the moment-to-moment interaction state (selection, in-progress drag position);
+  // the effects below re-seed them from the derived truth (agents/positions/activity/selectedId)
+  // only when that truth actually changes — never on every render — so an in-progress drag or a
+  // freshly-selected edge is never clobbered mid-interaction.
+  const [nodes, setNodes, onNodesChange] = useNodesState([] as Node[]);
+  const [edges, setEdges, onEdgesChange] = useEdgesState([] as Edge[]);
+
+  useEffect(() => setNodes(derivedNodes), [derivedNodes, setNodes]);
+  useEffect(() => setEdges(derivedEdges), [derivedEdges, setEdges]);
 
   // Grant A->B on drag-connect. Recipients store NAMES.
   const onConnect = useCallback(
@@ -250,6 +276,8 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
           <ReactFlow
             nodes={nodes}
             edges={edges}
+            onNodesChange={onNodesChange}
+            onEdgesChange={onEdgesChange}
             onConnect={onConnect}
             onEdgesDelete={onEdgesDelete}
             onNodeClick={onNodeClick}
@@ -266,7 +294,11 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
         </div>
         <div className="w-[320px] shrink-0 overflow-y-auto border-l border-border p-3">
           {showNewAgent ? (
-            <NewAgentForm onCreated={() => setShowNewAgent(false)} />
+            <NewAgentForm
+              defaultOpen
+              onCreated={() => setShowNewAgent(false)}
+              onError={setError}
+            />
           ) : selected ? (
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
@@ -281,7 +313,7 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
                   <Trash2 className="size-3.5" />
                 </Button>
               </div>
-              <AgentConfigForm agent={selected} />
+              <AgentConfigForm agent={selected} onError={setError} />
             </div>
           ) : (
             <p className="text-xs text-muted-foreground">

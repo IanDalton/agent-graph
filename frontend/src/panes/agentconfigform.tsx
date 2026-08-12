@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Network, Plus, Sparkles, Wrench } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -69,29 +69,65 @@ function CheckGroup({
 
 /** The stateful form body — role/tools/skills/recipients/instructions with dirty-tracked Save.
  *  Rendered by the keyed wrapper below, which remounts it whenever `agent` changes identity. */
-function AgentConfigFormInner({ agent }: { agent: AgentSpec }) {
+function AgentConfigFormInner({
+  agent,
+  onError,
+}: {
+  agent: AgentSpec;
+  onError?: (msg: string) => void;
+}) {
   const { config, skills, agents, updateAgent } = useApp();
   const toolGroups = Object.keys(config?.tool_groups ?? {});
   const libraryNames = skills.map((s) => s.name);
   const otherAgents = agents.filter((a) => a.agent_id !== agent.agent_id).map((a) => a.name);
 
-  const [role, setRole] = useState(agent.role);
-  const [instructions, setInstructions] = useState(agent.instructions);
+  // Frozen at mount — NOT the live `agent` prop. This component only remounts (via the wrapper's
+  // `agent_id + updated_at` key) on a REAL server-side change; a same-identity prop update (e.g. the
+  // org chart granting a chart edge on this agent via drag-connect, which patches `recipients`
+  // in-place without bumping `updated_at`) must not move this baseline. If it did, both the dirty
+  // check and Save's diff below would compare against post-drag data: dirty would misfire from an
+  // edit the user never made, and Save would resend the sheet's now-stale `recipients`, silently
+  // reverting the chart-granted edge.
+  const original = useRef(agent);
+
+  const [role, setRole] = useState(original.current.role);
+  const [instructions, setInstructions] = useState(original.current.instructions);
   // Normalize on read: a null list field (legacy/seeded specs) would otherwise break the checkbox
   // groups' `.includes` and the dirty comparison below.
-  const [tools, setTools] = useState<string[]>(agent.tools ?? []);
-  const [skl, setSkl] = useState<string[]>(agent.skills ?? []);
-  const [recipients, setRecipients] = useState<string[]>(agent.recipients ?? []);
+  const [tools, setTools] = useState<string[]>(original.current.tools ?? []);
+  const [skl, setSkl] = useState<string[]>(original.current.skills ?? []);
+  const [recipients, setRecipients] = useState<string[]>(original.current.recipients ?? []);
 
   const dirty =
-    role !== agent.role ||
-    instructions !== agent.instructions ||
-    !sameSet(tools, agent.tools) ||
-    !sameSet(skl, agent.skills) ||
-    !sameSet(recipients, agent.recipients);
+    role !== original.current.role ||
+    instructions !== original.current.instructions ||
+    !sameSet(tools, original.current.tools) ||
+    !sameSet(skl, original.current.skills) ||
+    !sameSet(recipients, original.current.recipients);
 
-  const save = () =>
-    updateAgent(agent.agent_id, { role, instructions, tools, skills: skl, recipients });
+  const save = async () => {
+    // Only the fields the user actually touched (diffed against the frozen mount snapshot, not the
+    // live prop) — an untouched field is omitted entirely, so a role-only save can never carry a
+    // stale `recipients` back over a concurrent chart edit (the backend PATCH is already partial,
+    // api.py's model_fields_set — omission, not the old value, is what protects the other field).
+    const patch: Partial<Omit<AgentSpec, "agent_id" | "name">> = {};
+    if (role !== original.current.role) patch.role = role;
+    if (instructions !== original.current.instructions) patch.instructions = instructions;
+    if (!sameSet(tools, original.current.tools)) patch.tools = tools;
+    if (!sameSet(skl, original.current.skills)) patch.skills = skl;
+    if (!sameSet(recipients, original.current.recipients)) patch.recipients = recipients;
+    if (Object.keys(patch).length === 0) return;
+
+    const ok = await updateAgent(agent.agent_id, patch);
+    if (ok) {
+      // Re-baseline the fields we just saved so dirty/Save reflect the new committed values
+      // immediately (this component won't remount for an optimistic client-side patch, since
+      // updateAgent's optimistic apply doesn't bump `updated_at`).
+      original.current = { ...original.current, ...patch };
+    } else {
+      onError?.(`Could not save ${agent.name}`);
+    }
+  };
 
   return (
     <div className="space-y-2">
@@ -143,14 +179,41 @@ function AgentConfigFormInner({ agent }: { agent: AgentSpec }) {
 
 /** The editable body of an agent's config: role, Tools/Skills/Can-message checkboxes, instructions,
  *  and a dirty-tracked Save. Used by the roster list (one instance per agent) and by the org-chart
- *  dialog's side sheet (one mounted instance reused across node clicks — hence the identity key). */
-export function AgentConfigForm({ agent }: { agent: AgentSpec }) {
-  return <AgentConfigFormInner key={agent.agent_id + (agent.updated_at ?? "")} agent={agent} />;
+ *  dialog's side sheet (one mounted instance reused across node clicks — hence the identity key).
+ *  `onError`: optional failure callback (e.g. the org chart's inline error strip); the roster list
+ *  passes nothing and keeps its old silent-log-only behaviour. */
+export function AgentConfigForm({
+  agent,
+  onError,
+}: {
+  agent: AgentSpec;
+  onError?: (msg: string) => void;
+}) {
+  return (
+    <AgentConfigFormInner
+      key={agent.agent_id + (agent.updated_at ?? "")}
+      agent={agent}
+      onError={onError}
+    />
+  );
 }
 
-export function NewAgentForm({ onCreated }: { onCreated?: () => void }) {
+export function NewAgentForm({
+  onCreated,
+  onError,
+  defaultOpen,
+}: {
+  onCreated?: () => void;
+  /** Optional failure callback for the create call; the roster list passes nothing (old UX: the
+   *  error is just logged in AppContext, the form stays open). */
+  onError?: (msg: string) => void;
+  /** Start with the fields already expanded instead of the collapsed "+ New agent" button — for a
+   *  caller (the org chart) whose OWN button already serves as the single click that opens this
+   *  form, so a second click to open the fields would be a redundant/confusing double-click. */
+  defaultOpen?: boolean;
+}) {
   const { createAgent } = useApp();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen ?? false);
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
   const [instructions, setInstructions] = useState("");
@@ -178,7 +241,8 @@ export function NewAgentForm({ onCreated }: { onCreated?: () => void }) {
       reset();
       onCreated?.();
     } catch {
-      // error already logged in AppContext; keep the form open
+      // error already logged in AppContext (createAgent rethrows after logging); keep the form open
+      onError?.(`Could not create agent "${name}"`);
     } finally {
       setSaving(false);
     }
