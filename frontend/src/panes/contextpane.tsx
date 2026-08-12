@@ -12,6 +12,7 @@ import { useApp } from "@/state/appcontext";
 import { MemoryGraphCard } from "@/panes/graphpane";
 import { DocumentsCard } from "@/panes/documentspane";
 import { AgentRoster } from "@/panes/agentroster";
+import { RosterChartCard } from "@/swarm/rosterchartcard";
 import { ProjectCard } from "@/panes/projectcard";
 import { FactsCard } from "@/panes/factspane";
 import { SwarmFlowCard } from "@/swarm/swarmflowcard";
@@ -586,7 +587,8 @@ export function ContextPane({ refreshKey }: { refreshKey: number }) {
         </TabsContent>
         {isSwarm && (
           <TabsContent value="agents" className="min-h-0 flex-1 overflow-y-auto">
-            <div className="p-3">
+            <div className="space-y-3 p-3">
+              <RosterChartCard />
               <AgentRoster />
             </div>
           </TabsContent>
