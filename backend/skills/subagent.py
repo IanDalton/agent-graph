@@ -142,6 +142,9 @@ def _subagent_system_prompt(row: dict, can_delegate: bool) -> str:
         "end user). If you created documents, name them in the report instead of pasting their "
         "full content."
     )
+    examples = (row.get("examples") or "").strip()
+    if examples:
+        prompt += f"\n\n# Examples\n{examples}"
     if can_delegate and recipients:
         prompt += (
             "\nYou are also a SUB-ORCHESTRATOR: you may delegate parts of this work to your "
@@ -233,6 +236,8 @@ async def dispatch_message(
         prompt=prompt,
         recipients=recipients,
         skills=list(row.get("skills") or []),
+        spec_model=row.get("model") or "",
+        visibility=row.get("output_visibility") or "user_facing",
         agent_id=row.get("agent_id", recipient),
         agent_name=row.get("name") or recipient,
         instance_id=uuid4().hex[:8],
@@ -345,6 +350,38 @@ class SubagentOutcome:
     error: str | None = None
 
 
+def _resolve_dispatch_model(
+    deps: GraphDependencies, model: Model | str | None, spec_model: str
+) -> tuple[Model | str, str]:
+    """Resolve the model a dispatch runs on, tolerating an unresolvable per-agent override.
+
+    ``model`` is the test seam (a literal ``Model``/string) and wins outright when given —
+    ``resolve_model`` is not even consulted. Otherwise a non-empty ``spec_model`` (the AgentSpec's
+    per-agent override label) is tried first via the same :func:`resolve_model` helper
+    ``main.build_agent`` uses for ``deps.model``. Dispatch NEVER fails on a bad label: resolving (or
+    later constructing an ``Agent`` on) an unknown/removed model raises, which is caught here and
+    falls back to the conversation's model (``deps.model``) plus a note line for the caller to
+    prefix onto the report, so the operator sees why the override didn't apply.
+    """
+    if model is not None:
+        return model, ""
+    label = (spec_model or "").strip()
+    if not label:
+        return resolve_model(deps.model), ""
+    try:
+        return resolve_model(label), ""
+    except Exception as exc:  # noqa: BLE001 — dispatch must never fail on an unresolvable model.
+        logger.warning(
+            "spec model %r unresolvable; falling back to the conversation model: %s",
+            label, exc, exc_info=True,
+        )
+        note = (
+            f"[Note: this agent's configured model ({label!r}) is unavailable; ran on the "
+            "conversation model instead.]\n\n"
+        )
+        return resolve_model(deps.model), note
+
+
 async def run_subagent(
     deps: GraphDependencies,
     *,
@@ -355,6 +392,8 @@ async def run_subagent(
     skills: list[str] | None = None,
     request_limit: int | None = None,
     model: Model | str | None = None,
+    spec_model: str = "",
+    visibility: str = "user_facing",
     agent_id: str = "",
     agent_name: str = "",
     instance_id: str = "",
@@ -363,8 +402,12 @@ async def run_subagent(
 
     The sub-agent shares the parent's dependencies (fresh run-scoped dicts, no ontology state
     leaks) and runs on the conversation's model (``deps.model``) unless ``model`` overrides it
-    (the test seam). Documents it creates are collected onto the outcome so the caller can
-    reference them instead of recreating them.
+    (the test seam) or ``spec_model`` (the AgentSpec's per-agent override label) resolves to one —
+    see :func:`_resolve_dispatch_model`: an unresolvable ``spec_model`` never fails the dispatch, it
+    falls back to the conversation model and prefixes a note onto the returned output. Documents it
+    creates are collected onto the outcome so the caller can reference them instead of recreating
+    them. ``visibility`` (``"user_facing"``/``"internal"``) rides onto the streamed ``agent_start``
+    frame so the UI's reading mode can collapse internal specialists' lanes.
 
     ``recipients`` are this delegate's agency communication-chart edges. When it has any and the
     depth ceiling (:data:`SWARM_MAX_DEPTH`) is not yet reached, it is granted its own
@@ -400,8 +443,9 @@ async def run_subagent(
         if _can_delegate(deps.agency_depth, recipients, _effective_max_depth(deps))
         else []
     )
+    resolved_model, model_note = _resolve_dispatch_model(deps, model, spec_model)
     agent: Agent[GraphDependencies, str] = Agent(
-        model if model is not None else resolve_model(deps.model),
+        resolved_model,
         deps_type=GraphDependencies,
         instructions=instructions,
         capabilities=[
@@ -425,7 +469,7 @@ async def run_subagent(
                 documents=documents,  # whatever it persisted before failing is still real
                 error=f"{type(exc).__name__}: {exc}",
             )
-        return SubagentOutcome(output=result.output, documents=documents)
+        return SubagentOutcome(output=model_note + result.output, documents=documents)
 
     # Streaming path: relay this delegate's events onto the shared sink, tagged with its identity.
     sink = deps.event_sink
@@ -439,7 +483,7 @@ async def run_subagent(
         except Exception:  # noqa: BLE001 — a sink hiccup can't be allowed to break the run.
             logger.warning("sub-agent event_sink push failed; dropping frame", exc_info=True)
 
-    output = ""
+    output = model_note
     # Repair reasoning leaked across channels via literal <think>/</think> tags (e.g. Ollama
     # qwen3), so a delegate's report text is the answer only, not its trapped chain-of-thought.
     splitter = ReasoningSplitter()
@@ -457,7 +501,7 @@ async def run_subagent(
         # the orchestrator or a sibling running the same spec.
         return f"{instance_id}:{'' if tool_call_id is None else tool_call_id}"
 
-    emit({"type": "agent_start"})
+    emit({"type": "agent_start", "visibility": visibility})
     try:
         async with agent.run_stream_events(
             prompt, deps=sub_deps, usage_limits=limits
