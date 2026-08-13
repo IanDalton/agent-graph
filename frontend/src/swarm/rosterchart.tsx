@@ -12,7 +12,7 @@ import ReactFlow, {
   type NodeMouseHandler,
 } from "reactflow";
 import "reactflow/dist/style.css";
-import { Bot, Check, Loader2, Network, Plus, Settings2, Trash2, X } from "lucide-react";
+import { Bot, Check, EyeOff, Loader2, Network, Plus, Settings2, Trash2, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
@@ -35,14 +35,16 @@ type RightView = "config" | "copilot";
 
 const ORCHESTRATOR_COLOR = "hsl(215 16% 60%)";
 
-/** Reused shape from swarmflowcard.tsx's ReactFlow nodes, plus a selection ring. */
-function nodeStyle(color: string, selected: boolean): React.CSSProperties {
+/** Reused shape from swarmflowcard.tsx's ReactFlow nodes, plus a selection ring. `internal` dashes
+ *  the border — a subtle, always-on (both debug modes) structural cue that this agent's output
+ *  stays inside the swarm rather than reaching the end user. */
+function nodeStyle(color: string, selected: boolean, internal?: boolean): React.CSSProperties {
   return {
     fontSize: 11,
     borderRadius: 8,
     padding: "6px 10px",
     minWidth: 130,
-    border: `2px solid ${color}`,
+    border: `2px ${internal ? "dashed" : "solid"} ${color}`,
     background: "hsl(var(--card))",
     color: "hsl(var(--foreground))",
     boxShadow: selected ? `0 0 0 2px ${color}66` : undefined,
@@ -56,9 +58,20 @@ function RosterNodeLabel({
   agent: AgentSpec;
   activity?: { running: boolean; toolCount: number };
 }) {
+  const internal = agent.output_visibility === "internal";
   return (
     <div className="text-left leading-tight">
-      <div className="max-w-[150px] truncate font-medium">{agent.name}</div>
+      <div className="flex max-w-[150px] items-center gap-1">
+        <span className="truncate font-medium">{agent.name}</span>
+        {internal && (
+          <EyeOff
+            className="size-2.5 shrink-0 opacity-60"
+            aria-label="Internal (output not shown to the user)"
+          >
+            <title>Internal — output not shown to the user</title>
+          </EyeOff>
+        )}
+      </div>
       <div className="max-w-[150px] truncate text-[9px] opacity-70">{agent.role}</div>
       {activity && (
         <div className="mt-0.5 flex items-center gap-1 text-[9px] opacity-80">
@@ -143,7 +156,11 @@ export function RosterChart({ open, onClose }: { open: boolean; onClose: () => v
         id: a.agent_id,
         position: positions.get(a.agent_id) ?? { x: 0, y: 0 },
         data: { label: <RosterNodeLabel agent={a} activity={activity.get(a.agent_id)} /> },
-        style: nodeStyle(colorForAgent(a.agent_id).hsl, selectedId === a.agent_id),
+        style: nodeStyle(
+          colorForAgent(a.agent_id).hsl,
+          selectedId === a.agent_id,
+          a.output_visibility === "internal"
+        ),
         // Never a real deletion target here — agent removal only happens through the sheet's
         // confirm-gated Delete button (removeAgent), never via ReactFlow's Delete-key node removal
         // (which has no confirm and would silently drop every edge touching the node).

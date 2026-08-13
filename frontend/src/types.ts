@@ -163,8 +163,10 @@ export interface ChatMessage {
   /** Ordered reasoning/tool chain (assistant turns only). */
   steps?: Step[];
   /** Swarm-mode per-instance run state, keyed by instanceId — drives each agent bubble's
-   *  running spinner (set on agent_start, cleared on agent_end). */
-  agents?: Record<string, { name: string; running: boolean }>;
+   *  running spinner (set on agent_start, cleared on agent_end). `visibility` is the frame-stamped
+   *  output_visibility ("user_facing"/"internal"); undefined on legacy traces recorded before the
+   *  backend stamped it — callers fall back to a roster lookup (see resolveVisibility). */
+  agents?: Record<string, { name: string; running: boolean; visibility?: string }>;
   streaming?: boolean;
   error?: string;
 }

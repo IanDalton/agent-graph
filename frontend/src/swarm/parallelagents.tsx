@@ -6,7 +6,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Markdown } from "@/components/markdown";
 import { DocumentCard, SkillChip } from "@/components/chatbubble";
 import { useApp } from "@/state/appcontext";
-import type { AgentRef, ChatMessage, Step } from "@/types";
+import { resolveVisibility } from "@/lib/stepvisibility";
+import type { AgentRef, AgentSpec, ChatMessage, Step } from "@/types";
 import { AgentBubble } from "./agentbubble";
 import { SwarmStepItem } from "./swarmstepitem";
 import { colorForAgent } from "./agentcolors";
@@ -117,8 +118,19 @@ function finalReport(lane: AgentLane): Extract<Step, { kind: "agent_text" }> | n
 
 /** One collapsed-phase row: colour dot, name, tool count, running/done indicator, plus everything
  *  the plan guarantees stays visible without expanding — the lane's skill chips, document cards,
- *  and final report (agent_text) — rendered below the strip. */
-function LaneSummaryRow({ lane, running }: { lane: AgentLane; running: boolean }) {
+ *  and (for user-facing agents) the final report (agent_text) — rendered below the strip. An
+ *  `internal` agent's report is omitted here: its output is swarm-internal plumbing, not something
+ *  the reading-mode user should see without explicitly expanding the phase (`forceVisible` still
+ *  shows it, since that's the "show me everything" escape hatch). */
+function LaneSummaryRow({
+  lane,
+  running,
+  internal,
+}: {
+  lane: AgentLane;
+  running: boolean;
+  internal: boolean;
+}) {
   const color = colorForAgent(lane.agent.agentId);
   const tools = toolCount(lane.steps);
   const report = finalReport(lane);
@@ -158,7 +170,7 @@ function LaneSummaryRow({ lane, running }: { lane: AgentLane; running: boolean }
       {documents.map((d) => (
         <DocumentCard key={d.id} step={d} />
       ))}
-      {report && (
+      {report && !internal && (
         <div className="prose prose-invert prose-sm max-w-none rounded-lg border border-white/10 bg-slate-900/40 px-2.5 py-2 text-xs">
           <Markdown>{report.text}</Markdown>
         </div>
@@ -175,9 +187,13 @@ function LaneSummaryRow({ lane, running }: { lane: AgentLane; running: boolean }
 function CollapsedPhase({
   lanes,
   isRunning,
+  messageAgents,
+  roster,
 }: {
   lanes: AgentLane[];
   isRunning: (id: string) => boolean;
+  messageAgents: ChatMessage["agents"] | undefined;
+  roster: AgentSpec[];
 }) {
   const [expanded, setExpanded] = useState(false);
   return (
@@ -203,6 +219,7 @@ function CollapsedPhase({
               key={lane.agent.instanceId}
               lane={lane}
               running={isRunning(lane.agent.instanceId)}
+              internal={resolveVisibility(messageAgents, roster, lane.agent) === "internal"}
             />
           ))}
         </div>
@@ -218,11 +235,13 @@ export function ParallelAgents({
   lanes: AgentLane[];
   agents?: ChatMessage["agents"];
 }) {
-  const { showDebug } = useApp();
+  const { showDebug, agents: roster } = useApp();
   const isRunning = (id: string) => agents?.[id]?.running ?? false;
 
   if (!showDebug) {
-    return <CollapsedPhase lanes={lanes} isRunning={isRunning} />;
+    return (
+      <CollapsedPhase lanes={lanes} isRunning={isRunning} messageAgents={agents} roster={roster} />
+    );
   }
 
   return <FullLanes lanes={lanes} isRunning={isRunning} />;

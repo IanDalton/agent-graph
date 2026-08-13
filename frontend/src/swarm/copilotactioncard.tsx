@@ -27,6 +27,12 @@ interface CreateProposal {
   skills: string[];
   recipients: string[];
   change_description: string;
+  /** Few-shot examples appended to the new agent's prompt ("" when unset). */
+  examples: string;
+  /** "user_facing" (default) or "internal". */
+  output_visibility: "user_facing" | "internal";
+  /** Per-agent model override label, or "" to inherit the conversation model. */
+  model: string;
 }
 
 interface UpdateProposal {
@@ -109,6 +115,9 @@ function buildProposal(kind: Proposal["kind"], o: Record<string, unknown>): Prop
       skills: strArr(o.skills),
       recipients: strArr(o.recipients),
       change_description: str(o.change_description),
+      examples: str(o.examples),
+      output_visibility: str(o.output_visibility) === "internal" ? "internal" : "user_facing",
+      model: str(o.model),
     };
   }
   if (kind === "update") {
@@ -119,6 +128,11 @@ function buildProposal(kind: Proposal["kind"], o: Record<string, unknown>): Prop
     if ("tools" in rawChanges) changes.tools = strArr(rawChanges.tools);
     if ("skills" in rawChanges) changes.skills = strArr(rawChanges.skills);
     if ("recipients" in rawChanges) changes.recipients = strArr(rawChanges.recipients);
+    if ("examples" in rawChanges) changes.examples = str(rawChanges.examples);
+    if ("output_visibility" in rawChanges)
+      changes.output_visibility =
+        str(rawChanges.output_visibility) === "internal" ? "internal" : "user_facing";
+    if ("model" in rawChanges) changes.model = str(rawChanges.model);
     return {
       kind,
       agent_id: str(o.agent_id),
@@ -166,6 +180,9 @@ interface FieldSnapshot {
   tools: string[];
   skills: string[];
   recipients: string[];
+  examples: string;
+  outputVisibility: string;
+  model: string;
 }
 
 function snapshotFields(agent: AgentSpec): FieldSnapshot {
@@ -175,6 +192,9 @@ function snapshotFields(agent: AgentSpec): FieldSnapshot {
     tools: [...(agent.tools ?? [])],
     skills: [...(agent.skills ?? [])],
     recipients: [...(agent.recipients ?? [])],
+    examples: agent.examples ?? "",
+    outputVisibility: agent.output_visibility ?? "user_facing",
+    model: agent.model ?? "",
   };
 }
 
@@ -192,7 +212,10 @@ function sameFields(a: FieldSnapshot | null, b: FieldSnapshot | null): boolean {
     a.instructions === b.instructions &&
     sameStringSet(a.tools, b.tools) &&
     sameStringSet(a.skills, b.skills) &&
-    sameStringSet(a.recipients, b.recipients)
+    sameStringSet(a.recipients, b.recipients) &&
+    a.examples === b.examples &&
+    a.outputVisibility === b.outputVisibility &&
+    a.model === b.model
   );
 }
 
@@ -232,14 +255,15 @@ function truncate(text: string, expanded: boolean): { shown: string; truncatable
   return { shown: `${text.slice(0, INSTRUCTIONS_PREVIEW_LEN)}…`, truncatable: true };
 }
 
-/** Collapsible instructions block (create card). */
-function InstructionsBlock({ text }: { text: string }) {
+/** Collapsible truncated text block (create card): instructions or few-shot examples — same
+ *  truncate-with-expand treatment for both. */
+function TruncatedTextBlock({ label, text }: { label: string; text: string }) {
   const [expanded, setExpanded] = useState(false);
   const { shown, truncatable } = truncate(text, expanded);
   return (
     <div className="space-y-0.5">
       <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-        Instructions
+        {label}
       </div>
       <p className="whitespace-pre-wrap rounded-md bg-white/5 px-2 py-1 text-[11px] text-foreground">
         {shown || "(empty)"}
@@ -317,6 +341,9 @@ const FIELD_LABEL: Record<string, string> = {
   tools: "Tools",
   skills: "Skills",
   recipients: "Can message",
+  examples: "Examples",
+  output_visibility: "Visibility",
+  model: "Model",
 };
 
 // --- Accents ------------------------------------------------------------------------------
@@ -422,6 +449,9 @@ export function CopilotActionCard({ step, onError }: { step: ToolStep; onError: 
             tools: proposal.tools,
             skills: proposal.skills,
             recipients: proposal.recipients,
+            examples: proposal.examples,
+            output_visibility: proposal.output_visibility,
+            model: proposal.model,
           });
           setApplied(true);
         } catch {
@@ -484,10 +514,25 @@ export function CopilotActionCard({ step, onError }: { step: ToolStep; onError: 
             </div>
             <p className="text-[11px] text-foreground">{proposal.role || "(empty)"}</p>
           </div>
+          <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+            <span>
+              Visibility:{" "}
+              <span className="text-foreground">
+                {proposal.output_visibility === "internal" ? "Internal" : "User-facing"}
+              </span>
+            </span>
+            <span>
+              Model:{" "}
+              <span className="font-mono text-foreground">
+                {proposal.model || "(inherit conversation model)"}
+              </span>
+            </span>
+          </div>
           <ChipRow label="Tools" items={proposal.tools} />
           <ChipRow label="Skills" items={proposal.skills} />
           <ChipRow label="Can message" items={proposal.recipients} />
-          <InstructionsBlock text={proposal.instructions} />
+          <TruncatedTextBlock label="Instructions" text={proposal.instructions} />
+          <TruncatedTextBlock label="Examples" text={proposal.examples} />
         </div>
       )}
 
