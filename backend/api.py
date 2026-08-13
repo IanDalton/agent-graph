@@ -1140,12 +1140,41 @@ class LoadModelRequest(BaseModel):
     kv_cache_type: str | None = None
 
 
+async def _auto_detect_profile() -> hw_models.HardwareProfile:
+    """Auto-detect hardware: local ``nvidia-smi`` first, then ``nvidia-smi`` inside the GPU-bearing
+    llama-server container via the Docker socket (the common case — the backend image has no GPU).
+    Shared by :func:`_load_hardware` and ``POST /api/hardware/detect``."""
+    profile = await hw_models.auto_profile()
+    if not profile.gpus:
+        try:
+            gpus = await llama_runtime.detect_nvidia_via_docker()
+        except Exception:  # noqa: BLE001 — detection is best-effort, never fatal.
+            logger.warning("docker-exec GPU detect failed", exc_info=True)
+            gpus = []
+        if gpus:
+            profile.gpus = gpus
+            profile.source = "auto"
+    return profile
+
+
 async def _load_hardware() -> hw_models.HardwareProfile:
-    """The saved hardware profile, or a best-effort auto-detected one when none has been saved."""
+    """The hardware profile recommendations run against.
+
+    A ``manual`` profile (saved by PUT /api/hardware) is the source of truth and always wins, GPUs or
+    not. A saved profile that detection produced earlier is trusted while it has GPUs; a GPU-less
+    default/auto one is re-detected (the GPU may simply not have been visible last time — e.g. the
+    llama-server container wasn't up). A successful detection is persisted so later calls and
+    GET /api/hardware agree without re-running docker."""
     saved = hw_models.load_profile(model_library.hardware_path())
-    if saved is not None:
+    if saved is not None and (saved.source == "manual" or saved.gpus):
         return saved
-    return await hw_models.auto_profile()
+    profile = await _auto_detect_profile()
+    if profile.gpus:
+        try:
+            hw_models.save_profile(model_library.hardware_path(), profile)
+        except OSError:
+            logger.warning("could not persist auto-detected hardware profile", exc_info=True)
+    return profile
 
 
 def _alias_for(filename: str) -> str:
@@ -1215,17 +1244,7 @@ async def detect_hardware() -> dict[str, Any]:
     container via the Docker socket (``llama_runtime.detect_nvidia_via_docker``). Still returns ``[]``
     GPUs when neither path sees one (truly headless/remote), the cue to fill the profile in manually.
     """
-    profile = await hw_models.auto_profile()
-    if not profile.gpus:
-        try:
-            gpus = await llama_runtime.detect_nvidia_via_docker()
-        except Exception:  # noqa: BLE001 — detection is best-effort, never fatal.
-            logger.warning("docker-exec GPU detect failed", exc_info=True)
-            gpus = []
-        if gpus:
-            profile.gpus = gpus
-            profile.source = "auto"
-    return profile.to_dict()
+    return (await _auto_detect_profile()).to_dict()
 
 
 @app.get("/api/models/search")
