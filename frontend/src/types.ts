@@ -74,6 +74,13 @@ export interface AgentSpec {
   recipients: string[];
   created_at?: string;
   updated_at?: string;
+  /** Few-shot examples appended to this agent's prompt ("" when unset). */
+  examples?: string;
+  /** Whether this agent's output is shown to the end user or stays internal to the swarm
+   *  (undefined/legacy specs behave as "user_facing"). */
+  output_visibility?: "user_facing" | "internal";
+  /** Model label this agent runs on, or "" to inherit the conversation's model. */
+  model?: string;
 }
 
 /** A user-uploaded file attached to a message. During the live turn `data` holds the base64 bytes
@@ -186,7 +193,7 @@ export type StreamEvent =
       mime_type: string;
     }
   | ({ type: "skill"; action: "used" | "created"; skill_name: string } & AgentTag)
-  | { type: "agent_start"; agent_id: string; name: string; instance_id: string }
+  | { type: "agent_start"; agent_id: string; name: string; instance_id: string; visibility?: string }
   | { type: "agent_end"; agent_id: string; name: string; instance_id: string }
   | { type: "final"; text: string }
   | { type: "error"; message: string };

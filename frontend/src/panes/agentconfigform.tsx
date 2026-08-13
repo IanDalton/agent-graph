@@ -1,8 +1,19 @@
 import { useRef, useState } from "react";
-import { Network, Plus, Sparkles, Wrench } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Eye,
+  EyeOff,
+  Network,
+  Plus,
+  Sparkles,
+  Wrench,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 import { useApp } from "@/state/appcontext";
 import type { AgentSpec } from "@/types";
 
@@ -97,13 +108,24 @@ function AgentConfigFormInner({
   const [tools, setTools] = useState<string[]>(original.current.tools ?? []);
   const [skl, setSkl] = useState<string[]>(original.current.skills ?? []);
   const [recipients, setRecipients] = useState<string[]>(original.current.recipients ?? []);
+  // Same tolerance as the list fields above: a spec persisted before these columns existed comes
+  // back with them undefined/null, so normalize to their defaults on read.
+  const [examples, setExamples] = useState(original.current.examples ?? "");
+  const [visibility, setVisibility] = useState<"user_facing" | "internal">(
+    original.current.output_visibility ?? "user_facing"
+  );
+  const [model, setModel] = useState(original.current.model ?? "");
+  const [examplesOpen, setExamplesOpen] = useState(!!(original.current.examples ?? "").trim());
 
   const dirty =
     role !== original.current.role ||
     instructions !== original.current.instructions ||
     !sameSet(tools, original.current.tools) ||
     !sameSet(skl, original.current.skills) ||
-    !sameSet(recipients, original.current.recipients);
+    !sameSet(recipients, original.current.recipients) ||
+    examples !== (original.current.examples ?? "") ||
+    visibility !== (original.current.output_visibility ?? "user_facing") ||
+    model !== (original.current.model ?? "");
 
   const save = async () => {
     // Only the fields the user actually touched (diffed against the frozen mount snapshot, not the
@@ -116,6 +138,10 @@ function AgentConfigFormInner({
     if (!sameSet(tools, original.current.tools)) patch.tools = tools;
     if (!sameSet(skl, original.current.skills)) patch.skills = skl;
     if (!sameSet(recipients, original.current.recipients)) patch.recipients = recipients;
+    if (examples !== (original.current.examples ?? "")) patch.examples = examples;
+    if (visibility !== (original.current.output_visibility ?? "user_facing"))
+      patch.output_visibility = visibility;
+    if (model !== (original.current.model ?? "")) patch.model = model;
     if (Object.keys(patch).length === 0) return;
 
     const ok = await updateAgent(agent.agent_id, patch);
@@ -162,6 +188,84 @@ function AgentConfigFormInner({
         onToggle={(n) => setRecipients((r) => toggle(r, n))}
         empty="No other agents to message."
       />
+      <div className="space-y-1">
+        <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+          <Eye className="size-3 shrink-0" />
+          Output visibility
+        </div>
+        <div className="flex items-center gap-1 rounded-lg border border-border bg-muted/30 p-0.5">
+          <button
+            type="button"
+            onClick={() => setVisibility("user_facing")}
+            title="Conversation-facing"
+            aria-pressed={visibility === "user_facing"}
+            className={cn(
+              "flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+              visibility === "user_facing"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <Eye className="size-3" />
+            Conversation-facing
+          </button>
+          <button
+            type="button"
+            onClick={() => setVisibility("internal")}
+            title="Internal"
+            aria-pressed={visibility === "internal"}
+            className={cn(
+              "flex flex-1 items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors",
+              visibility === "internal"
+                ? "bg-background text-foreground shadow-sm"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <EyeOff className="size-3" />
+            Internal
+          </button>
+        </div>
+      </div>
+      <div className="space-y-1">
+        <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+          <Cpu className="size-3 shrink-0" />
+          Model
+        </div>
+        <select
+          value={model}
+          onChange={(e) => setModel(e.target.value)}
+          className="h-7 w-full rounded-md border border-input bg-background px-2 text-xs outline-none focus-visible:ring-1 focus-visible:ring-ring"
+        >
+          <option value="">Inherit conversation model</option>
+          {(config?.models ?? []).map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="space-y-1">
+        <button
+          type="button"
+          onClick={() => setExamplesOpen((o) => !o)}
+          className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+        >
+          {examplesOpen ? (
+            <ChevronDown className="size-3.5 shrink-0" />
+          ) : (
+            <ChevronRight className="size-3.5 shrink-0" />
+          )}
+          Examples
+        </button>
+        {examplesOpen && (
+          <Textarea
+            value={examples}
+            onChange={(e) => setExamples(e.target.value)}
+            placeholder="Few-shot examples appended to this agent's prompt — show ideal exchanges"
+            className="max-h-40 min-h-[64px] resize-y text-[11px]"
+          />
+        )}
+      </div>
       <Textarea
         value={instructions}
         onChange={(e) => setInstructions(e.target.value)}
@@ -237,6 +341,9 @@ export function NewAgentForm({
         tools: ["web", "documents"],
         skills: [],
         recipients: [],
+        examples: "",
+        output_visibility: "user_facing",
+        model: "",
       });
       reset();
       onCreated?.();
