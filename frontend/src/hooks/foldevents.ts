@@ -134,7 +134,10 @@ export function applyEvent(m: ChatMessage, ev: StreamEvent): ChatMessage {
         ...m,
         agents: {
           ...(m.agents ?? {}),
-          [ev.instance_id]: { name: ev.name, running: true },
+          // `visibility` is the frame-stamped output_visibility (Task 2's backend stamping);
+          // undefined for pre-stamp/legacy traces, resolved with a roster fallback at render time
+          // (see lib/stepvisibility.ts's resolveVisibility).
+          [ev.instance_id]: { name: ev.name, running: true, visibility: ev.visibility },
         },
       };
     case "agent_end": {
@@ -144,7 +147,9 @@ export function applyEvent(m: ChatMessage, ev: StreamEvent): ChatMessage {
         ...m,
         agents: {
           ...agents,
-          [ev.instance_id]: { name: prev?.name ?? ev.name, running: false },
+          // Spread `prev` first so the visibility stamped on agent_start survives — this case used
+          // to rebuild the entry from scratch (name + running only), silently dropping it.
+          [ev.instance_id]: { ...prev, name: prev?.name ?? ev.name, running: false },
         },
       };
     }

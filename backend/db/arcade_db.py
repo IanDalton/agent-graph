@@ -293,6 +293,11 @@ class ArcadeClient:
             "CREATE PROPERTY AgentSpec.recipients IF NOT EXISTS LIST",
             # The marketplace skills granted to this specialist (by name). Missing/NULL ⇒ none.
             "CREATE PROPERTY AgentSpec.skills IF NOT EXISTS LIST",
+            # Orchestration enrichment (additive, tolerant defaults — see repository._normalize_agent_spec):
+            # few-shot examples appended to the prompt, reading-mode visibility, per-agent model override.
+            "CREATE PROPERTY AgentSpec.examples IF NOT EXISTS STRING",
+            "CREATE PROPERTY AgentSpec.output_visibility IF NOT EXISTS STRING",
+            "CREATE PROPERTY AgentSpec.model IF NOT EXISTS STRING",
             "CREATE PROPERTY Skill.skill_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON Skill (skill_id) UNIQUE",
             "CREATE PROPERTY Skill.user_id IF NOT EXISTS STRING",

@@ -20,6 +20,12 @@ from backend.schemas.document_schemas import DocumentInfo
 # kebab-case, 2-40 chars: 'pitch-deck-designer', 'market-researcher'.
 _AGENT_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
 
+# The only valid values for AgentSpec.output_visibility: "user_facing" (default) renders normally
+# in reading mode; "internal" collapses the agent's final report in reading mode (its documents/
+# skill cards stay visible — see the orchestration-enrichment plan's Global Constraints). Exported
+# so every layer (schemas, API models, copilot validators) checks against the same set.
+VISIBILITIES = frozenset({"user_facing", "internal"})
+
 # The tool bundles a sub-agent may be granted. Keys are what CreateAgentArgs.tools accepts;
 # the matching capability builders live in backend.skills.subagent.
 TOOL_GROUPS: dict[str, str] = {
@@ -55,6 +61,16 @@ def _valid_recipients(recipients: list[str]) -> list[str]:
             "e.g. 'market-researcher'."
         )
     return list(dict.fromkeys(cleaned))
+
+
+def _valid_visibility(value: str) -> str:
+    """Normalize/validate an ``output_visibility`` value against :data:`VISIBILITIES`."""
+    low = value.strip().lower()
+    if low not in VISIBILITIES:
+        raise ValueError(
+            f"output_visibility must be one of {sorted(VISIBILITIES)}, got {value!r}."
+        )
+    return low
 
 
 def _valid_skills(skills: list[str]) -> list[str]:
@@ -110,6 +126,28 @@ class CreateAgentArgs(BaseModel):
             "needs the `sandbox` tool group to run them."
         ),
     )
+    examples: str = Field(
+        "",
+        description=(
+            "Optional few-shot examples appended to this agent's prompt — show ideal exchanges "
+            "(input -> ideal output) to steer its style/quality. Free text, empty by default."
+        ),
+    )
+    output_visibility: str = Field(
+        "user_facing",
+        description=(
+            f"One of {sorted(VISIBILITIES)}. 'user_facing' (default) reports normally; 'internal' "
+            "collapses this agent's final report in reading mode (its documents/skills stay visible)."
+        ),
+    )
+    model: str = Field(
+        "",
+        description=(
+            "Optional per-agent model override label (e.g. 'local/qwen3-8b'). Empty (default) "
+            "inherits the conversation's model. An unresolvable label falls back to the "
+            "conversation model at dispatch time — this is never validated against availability here."
+        ),
+    )
 
     @field_validator("name")
     @classmethod
@@ -137,6 +175,11 @@ class CreateAgentArgs(BaseModel):
     def _check_skills(cls, v: list[str]) -> list[str]:
         return _valid_skills(v)
 
+    @field_validator("output_visibility")
+    @classmethod
+    def _check_visibility(cls, v: str) -> str:
+        return _valid_visibility(v)
+
 
 class UpdateAgentArgs(BaseModel):
     """Revise an existing sub-agent in place (instead of creating a near-duplicate)."""
@@ -163,6 +206,17 @@ class UpdateAgentArgs(BaseModel):
             "user's library. Pass [] to revoke all; omit to keep the current grants."
         ),
     )
+    examples: str | None = Field(
+        None, description="New few-shot examples text (replaces the old one); omit to keep it."
+    )
+    output_visibility: str | None = Field(
+        None,
+        description=f"New visibility, one of {sorted(VISIBILITIES)}; omit to keep the current one.",
+    )
+    model: str | None = Field(
+        None,
+        description="New model override label ('' clears it, inheriting the conversation model).",
+    )
 
     @field_validator("tools")
     @classmethod
@@ -178,6 +232,11 @@ class UpdateAgentArgs(BaseModel):
     @classmethod
     def _check_skills(cls, v: list[str] | None) -> list[str] | None:
         return _valid_skills(v) if v is not None else None
+
+    @field_validator("output_visibility")
+    @classmethod
+    def _check_visibility(cls, v: str | None) -> str | None:
+        return _valid_visibility(v) if v is not None else None
 
 
 class AgentSpecInfo(BaseModel):
@@ -196,6 +255,11 @@ class AgentSpecInfo(BaseModel):
         default_factory=list,
         description="Marketplace skills granted to this agent (by name).",
     )
+    examples: str = Field("", description="Few-shot examples appended to this agent's prompt.")
+    output_visibility: str = Field(
+        "user_facing", description=f"One of {sorted(VISIBILITIES)}."
+    )
+    model: str = Field("", description="Per-agent model override label ('' = inherit).")
     created_at: str | None = None
     updated_at: str | None = None
 

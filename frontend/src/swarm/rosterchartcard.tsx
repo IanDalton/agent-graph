@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import ReactFlow, { Background, MarkerType, type Edge, type Node } from "reactflow";
 import "reactflow/dist/style.css";
-import { Maximize2, Network } from "lucide-react";
+import { EyeOff, Maximize2, Network } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,14 +13,15 @@ import { RosterChart } from "@/swarm/rosterchart";
 const ORCHESTRATOR_COLOR = "hsl(215 16% 60%)";
 
 /** Reused shape from rosterchart.tsx's nodeStyle, minus the selection ring (nothing is ever
- *  selected in this read-only preview). */
-function nodeStyle(color: string): React.CSSProperties {
+ *  selected in this read-only preview). `internal` dashes the border, same subtle cue as the
+ *  full chart, visible in both debug modes (structural info, not reading-mode content). */
+function nodeStyle(color: string, internal?: boolean): React.CSSProperties {
   return {
     fontSize: 11,
     borderRadius: 8,
     padding: "6px 10px",
     minWidth: 130,
-    border: `2px solid ${color}`,
+    border: `2px ${internal ? "dashed" : "solid"} ${color}`,
     background: "hsl(var(--card))",
     color: "hsl(var(--foreground))",
   };
@@ -48,19 +49,32 @@ export function RosterChartCard() {
         },
         style: nodeStyle(ORCHESTRATOR_COLOR),
       },
-      ...agents.map((a) => ({
-        id: a.agent_id,
-        position: positions.get(a.agent_id) ?? { x: 0, y: 0 },
-        data: {
-          label: (
-            <div className="text-left leading-tight">
-              <div className="max-w-[150px] truncate font-medium">{a.name}</div>
-              <div className="max-w-[150px] truncate text-[9px] opacity-70">{a.role}</div>
-            </div>
-          ),
-        },
-        style: nodeStyle(colorForAgent(a.agent_id).hsl),
-      })),
+      ...agents.map((a) => {
+        const internal = a.output_visibility === "internal";
+        return {
+          id: a.agent_id,
+          position: positions.get(a.agent_id) ?? { x: 0, y: 0 },
+          data: {
+            label: (
+              <div className="text-left leading-tight">
+                <div className="flex max-w-[150px] items-center gap-1">
+                  <span className="truncate font-medium">{a.name}</span>
+                  {internal && (
+                    <EyeOff
+                      className="size-2.5 shrink-0 opacity-60"
+                      aria-label="Internal (output not shown to the user)"
+                    >
+                      <title>Internal — output not shown to the user</title>
+                    </EyeOff>
+                  )}
+                </div>
+                <div className="max-w-[150px] truncate text-[9px] opacity-70">{a.role}</div>
+              </div>
+            ),
+          },
+          style: nodeStyle(colorForAgent(a.agent_id).hsl, internal),
+        };
+      }),
     ];
     const edges: Edge[] = rosterEdges(agents).map((e) => ({
       id: e.id,

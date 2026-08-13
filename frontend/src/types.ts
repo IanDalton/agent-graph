@@ -74,6 +74,13 @@ export interface AgentSpec {
   recipients: string[];
   created_at?: string;
   updated_at?: string;
+  /** Few-shot examples appended to this agent's prompt ("" when unset). */
+  examples?: string;
+  /** Whether this agent's output is shown to the end user or stays internal to the swarm
+   *  (undefined/legacy specs behave as "user_facing"). */
+  output_visibility?: "user_facing" | "internal";
+  /** Model label this agent runs on, or "" to inherit the conversation's model. */
+  model?: string;
 }
 
 /** A user-uploaded file attached to a message. During the live turn `data` holds the base64 bytes
@@ -156,8 +163,10 @@ export interface ChatMessage {
   /** Ordered reasoning/tool chain (assistant turns only). */
   steps?: Step[];
   /** Swarm-mode per-instance run state, keyed by instanceId — drives each agent bubble's
-   *  running spinner (set on agent_start, cleared on agent_end). */
-  agents?: Record<string, { name: string; running: boolean }>;
+   *  running spinner (set on agent_start, cleared on agent_end). `visibility` is the frame-stamped
+   *  output_visibility ("user_facing"/"internal"); undefined on legacy traces recorded before the
+   *  backend stamped it — callers fall back to a roster lookup (see resolveVisibility). */
+  agents?: Record<string, { name: string; running: boolean; visibility?: string }>;
   streaming?: boolean;
   error?: string;
 }
@@ -186,7 +195,7 @@ export type StreamEvent =
       mime_type: string;
     }
   | ({ type: "skill"; action: "used" | "created"; skill_name: string } & AgentTag)
-  | { type: "agent_start"; agent_id: string; name: string; instance_id: string }
+  | { type: "agent_start"; agent_id: string; name: string; instance_id: string; visibility?: string }
   | { type: "agent_end"; agent_id: string; name: string; instance_id: string }
   | { type: "final"; text: string }
   | { type: "error"; message: string };

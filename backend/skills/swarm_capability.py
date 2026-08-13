@@ -233,6 +233,9 @@ def _spec_info(row: dict) -> AgentSpecInfo:
         tools=list(row.get("tools") or []),
         recipients=list(row.get("recipients") or []),
         skills=list(row.get("skills") or []),
+        examples=row.get("examples") or "",
+        output_visibility=row.get("output_visibility") or "user_facing",
+        model=row.get("model") or "",
         created_at=row.get("created_at"),
         updated_at=row.get("updated_at"),
     )
@@ -274,6 +277,9 @@ async def create_agent(
         tools=args.tools,
         recipients=args.recipients,
         skills=args.skills,
+        examples=args.examples,
+        output_visibility=args.output_visibility,
+        model=args.model,
     )
     return AgentSpecInfo(
         agent_id=agent_id,
@@ -283,16 +289,19 @@ async def create_agent(
         tools=args.tools,
         recipients=args.recipients,
         skills=args.skills,
+        examples=args.examples,
+        output_visibility=args.output_visibility,
+        model=args.model,
     )
 
 
 @swarm_capability.tool
 async def update_agent(ctx: RunContext[GraphDependencies], args: UpdateAgentArgs) -> str:
-    """Revise an existing agent's role, instructions, tools, recipients and/or skills (name is immutable).
+    """Revise an existing agent's role/instructions/tools/recipients/skills/examples/visibility/model.
 
     `instructions`, `tools`, `recipients` and `skills` REPLACE the old values — send the complete new
     prompt/lists. Pass `recipients=[]` to cut an agent's outgoing edges (make it a leaf), or
-    `skills=[]` to revoke all its skills.
+    `skills=[]` to revoke all its skills. `output_visibility` must be 'user_facing' or 'internal'.
     """
     if (
         args.role is None
@@ -300,9 +309,13 @@ async def update_agent(ctx: RunContext[GraphDependencies], args: UpdateAgentArgs
         and args.tools is None
         and args.recipients is None
         and args.skills is None
+        and args.examples is None
+        and args.output_visibility is None
+        and args.model is None
     ):
         raise ModelRetry(
-            "Nothing to update: pass a new role, instructions, tools, recipients and/or skills."
+            "Nothing to update: pass a new role, instructions, tools, recipients, skills, "
+            "examples, output_visibility and/or model."
         )
     deps = ctx.deps
     row = await repo.get_agent_spec(deps.db, deps.user_id, args.agent)
@@ -319,6 +332,9 @@ async def update_agent(ctx: RunContext[GraphDependencies], args: UpdateAgentArgs
         tools=args.tools,
         recipients=args.recipients,
         skills=args.skills,
+        examples=args.examples,
+        output_visibility=args.output_visibility,
+        model=args.model,
     )
     return f"Updated agent {row.get('name') or row['agent_id']}."
 
