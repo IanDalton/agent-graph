@@ -261,6 +261,17 @@ def test_subagent_system_prompt_omits_examples_section_when_absent() -> None:
     assert "\n\n# Examples\n" not in prompt
 
 
+def test_subagent_system_prompt_sub_orchestrator_note_precedes_examples() -> None:
+    # For a spec with BOTH examples and chart edges, the delegation directive must sit BEFORE the
+    # Examples section (examples end the prompt) — otherwise it reads as example content rather
+    # than an instruction, and the model may not treat it as binding.
+    row = {**RUNTIME_ROW, "examples": "Q: ...\nA: ...", "recipients": ["teammate"]}
+    prompt = _subagent_system_prompt(row, can_delegate=True)
+    note_idx = prompt.index("SUB-ORCHESTRATOR")
+    examples_idx = prompt.index("\n\n# Examples\n")
+    assert note_idx < examples_idx
+
+
 # ---- run_subagent: model resolution + fallback --------------------------------------------- #
 def test_run_subagent_falls_back_to_conversation_model_when_spec_model_unresolvable(
     monkeypatch: pytest.MonkeyPatch,

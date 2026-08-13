@@ -142,9 +142,6 @@ def _subagent_system_prompt(row: dict, can_delegate: bool) -> str:
         "end user). If you created documents, name them in the report instead of pasting their "
         "full content."
     )
-    examples = (row.get("examples") or "").strip()
-    if examples:
-        prompt += f"\n\n# Examples\n{examples}"
     if can_delegate and recipients:
         prompt += (
             "\nYou are also a SUB-ORCHESTRATOR: you may delegate parts of this work to your "
@@ -153,6 +150,9 @@ def _subagent_system_prompt(row: dict, can_delegate: bool) -> str:
             "dependent step). Give each a self-contained assignment (they cannot see your context) "
             "and fold their reports into your own."
         )
+    examples = (row.get("examples") or "").strip()
+    if examples:
+        prompt += f"\n\n# Examples\n{examples}"
     return prompt
 
 
