@@ -1,3 +1,4 @@
+import { memo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
@@ -8,8 +9,11 @@ import { cn } from "@/lib/utils";
  * styling that fits inside a chat bubble. Kept compact: tight vertical rhythm,
  * inline code chips, and horizontally scrollable code/tables so long content
  * never blows out the bubble width.
+ *
+ * Memoized on its (string) props so unchanged bubbles skip the markdown re-parse
+ * during streaming.
  */
-export function Markdown({
+export const Markdown = memo(function Markdown({
   children,
   className,
 }: {
@@ -55,4 +59,4 @@ export function Markdown({
       </ReactMarkdown>
     </div>
   );
-}
+});

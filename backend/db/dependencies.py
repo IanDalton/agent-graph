@@ -75,12 +75,16 @@ class GraphDependencies:
     # the human-readable user Message so a reloaded bubble can re-open them. Run-scoped; empty when
     # the turn carried no uploads.
     uploaded_attachments: list[dict[str, Any]] = field(default_factory=list)
-    # Marketplace skills enabled for this conversation (by name; see repo.get_conversation_enabled_skills).
-    # Read by the Skills capability (descriptions injected per turn, load_skill, sandbox file mount).
-    # Empty when no skills are enabled. Run-scoped; set per turn by stream_run.
+    # Marketplace skills active for this run (by name). Regular/research turns get the user's
+    # WHOLE account library (set per turn by stream_run from repo.list_skills); a swarm specialist
+    # gets its AgentSpec's assigned subset (set by run_subagent). Read by the Skills capability
+    # (descriptions injected per turn, load_skill, sandbox file mount). Empty when there are none.
     enabled_skills: list[str] = field(default_factory=list)
     # The owning project of this conversation (None = ungrouped). Set per turn by stream_run from
     # repo.get_conversation_project_id. Read by system_prompt.project_documents_block (to advertise
     # the project's + the user's global reference documents) and by the project document tools
     # (list/read/search_project_documents) to scope their queries.
     project_id: str | None = None
+    # Minted per streamed turn by stream_run; stamps the persisted Message rows so the reload path
+    # can join the TurnTrace.
+    turn_id: str | None = None

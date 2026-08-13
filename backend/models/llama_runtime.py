@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from backend.models.hardware import GpuInfo
+from backend.models.hardware import GpuInfo, parse_nvidia_smi_csv
 
 logger = logging.getLogger("agent_graph.llama_runtime")
 
@@ -100,17 +100,7 @@ async def detect_nvidia_via_docker(container: str | None = None) -> list[GpuInfo
     )
     if res is None or res[0] != 0:
         return []
-    gpus: list[GpuInfo] = []
-    for line in res[1].splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        name, _, mem = line.rpartition(",")
-        try:
-            gpus.append(GpuInfo(name=name.strip(), vram_mb=int(float(mem.strip()))))
-        except ValueError:
-            continue
-    return gpus
+    return parse_nvidia_smi_csv(res[1])
 
 
 # --------------------------------------------------------------------------- inspect / recreate

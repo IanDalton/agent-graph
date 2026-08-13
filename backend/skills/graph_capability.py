@@ -266,6 +266,10 @@ async def _persist_turn(ctx: RunContext[GraphDependencies], *, result: AgentRunR
                         # Files uploaded this turn (persisted as Documents by stream_run) so a
                         # reloaded user bubble can re-open them; None for a text-only turn.
                         attachments=getattr(deps, "uploaded_attachments", None) or None,
+                        # Stamps the row with this streamed turn's id so the reload path can join
+                        # the TurnTrace (see get_messages' trace-attach logic). None outside
+                        # stream_run (e.g. CLI runs).
+                        turn_id=getattr(deps, "turn_id", None),
                     ),
                     what="append_user_message",
                 )
@@ -275,13 +279,22 @@ async def _persist_turn(ctx: RunContext[GraphDependencies], *, result: AgentRunR
                     repo.append_message(
                         deps.db, deps.user_id, deps.conversation_id, "assistant", content,
                         embedding=await _embed(ctx, content),
+                        turn_id=getattr(deps, "turn_id", None),
                     ),
                     what="append_assistant_message",
                 )
+    # Count the conversation's messages once and thread the count through the summary + curation
+    # gates below (each would otherwise recount, and a triggered worker recounted yet again).
+    # Tolerant: on failure pass None so each gate falls back to counting for itself.
+    try:
+        message_count: int | None = await repo.count_messages(deps.db, deps.conversation_id)
+    except Exception:  # noqa: BLE001 — counting is best-effort, like the writes above.
+        logger.warning("count_messages failed; summary/curation gates will recount", exc_info=True)
+        message_count = None
     # Refresh the cached conversation summary, but only once every N messages (handled inside).
     # The response has already streamed to the user; this runs after, and is best-effort.
     await _best_effort(
-        summarization.maybe_refresh_summary(deps.db, deps.conversation_id),
+        summarization.maybe_refresh_summary(deps.db, deps.conversation_id, count=message_count),
         what="refresh_summary",
     )
     # Curate long-term memory (extract/dedupe facts, rewrite the user profile, grow the graph), but
@@ -290,7 +303,7 @@ async def _persist_turn(ctx: RunContext[GraphDependencies], *, result: AgentRunR
     from backend import memory_curator
 
     await _best_effort(
-        memory_curator.maybe_curate_memory(deps),
+        memory_curator.maybe_curate_memory(deps, count=message_count),
         what="curate_memory",
     )
     # Fill in a blank conversation title after the first completed turn.

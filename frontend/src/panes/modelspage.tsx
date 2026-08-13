@@ -5,7 +5,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   Cpu,
   Download,
   HardDrive,
@@ -20,8 +19,10 @@ import {
 } from "lucide-react";
 
 import { api } from "@/api/client";
+import { CapabilityIcons } from "@/components/capabilityicons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { CopyButton } from "@/components/ui/copybutton";
 import { Dialog } from "@/components/ui/dialog";
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -29,7 +30,16 @@ import { Slider } from "@/components/ui/slider";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 import { useApp } from "@/state/appcontext";
-import type { Fit, GpuInfo, HardwareProfile, HfFile, HfModel, LoadModelResult, LocalModel } from "@/types";
+import type {
+  Fit,
+  GpuInfo,
+  HardwareProfile,
+  HfFile,
+  HfModel,
+  LoadModelResult,
+  LocalModel,
+  RecommendResult,
+} from "@/types";
 
 const KV_TYPES = ["f16", "q8_0", "q4_0"];
 
@@ -77,26 +87,6 @@ function FitBadge({ fit }: { fit?: Fit }) {
   if (!fit) return null;
   const meta = FIT_META[fit];
   return <span className={cn("rounded-md border px-1.5 py-0.5 text-[10px] font-medium", meta.cls)}>{meta.label}</span>;
-}
-
-/** A small "copy to clipboard" button with a transient check. */
-function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // clipboard unavailable (insecure context) — no-op
-    }
-  };
-  return (
-    <Button variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={copy} title="Copy to clipboard">
-      {copied ? <Check className="size-3.5 text-primary" /> : <Copy className="size-3.5" />}
-      {copied ? "Copied" : label}
-    </Button>
-  );
 }
 
 /** A small text input matching the inline style used elsewhere (e.g. SkillMarketplace). */
@@ -207,7 +197,7 @@ function AdvancedConfig({ target, onBack }: { target: ConfigTarget; onBack: () =
   const { localModels } = useApp();
   const [contextLen, setContextLen] = useState<number | "">("");
   const [kvType, setKvType] = useState<string>("");
-  const [result, setResult] = useState<Awaited<ReturnType<typeof api.recommendModel>> | null>(null);
+  const [result, setResult] = useState<RecommendResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadResult, setLoadResult] = useState<LoadModelResult | null>(null);
   const initialized = useRef(false);
@@ -543,7 +533,10 @@ function DiscoverTab({ onConfigure }: { onConfigure: (t: ConfigTarget) => void }
                 >
                   {open ? <ChevronDown className="size-4 shrink-0" /> : <ChevronRight className="size-4 shrink-0" />}
                   <div className="min-w-0 flex-1">
-                    <div className="truncate font-mono text-sm">{repo.repo_id}</div>
+                    <div className="flex items-center gap-2">
+                      <div className="truncate font-mono text-sm">{repo.repo_id}</div>
+                      <CapabilityIcons caps={repo.capabilities} />
+                    </div>
                     <div className="text-[11px] text-muted-foreground">
                       ↓ {repo.downloads.toLocaleString()} · ♥ {repo.likes.toLocaleString()}
                       {repo.gated && " · gated"}
@@ -704,6 +697,7 @@ function LibraryTab({ onConfigure }: { onConfigure: (t: ConfigTarget) => void })
                     Active
                   </Badge>
                 )}
+                <CapabilityIcons caps={m.capabilities} />
               </div>
               <div className="mt-0.5 text-[11px] text-muted-foreground">
                 {m.quant && <span className="mr-2">{m.quant}</span>}

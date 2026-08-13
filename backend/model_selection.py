@@ -24,6 +24,13 @@ import os
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
+from backend.models.capabilities import env_labels
+# The UI label prefix for a local llama.cpp model (parallels the old ``ollama/`` convention). A label
+# is either a hosted Pydantic AI string (``provider:model`` — only via the AGENT_MODEL escape hatch)
+# or ``local/<name>`` for a llama.cpp model. Defined once in the (pydantic_ai-free) model library and
+# re-exported here for this module's callers.
+from backend.models.library import LOCAL_PREFIX
+
 # llama-server's default OpenAI-compatible endpoint. The compose service defaults to
 # ``http://llamacpp:8080/v1``; a standalone server on the host is ``http://localhost:8080/v1``.
 DEFAULT_LLAMACPP_BASE_URL = "http://localhost:8080/v1"
@@ -31,11 +38,6 @@ DEFAULT_LLAMACPP_BASE_URL = "http://localhost:8080/v1"
 # A neutral name used when no specific model name is configured. llama-server ignores/loosely
 # matches the request ``model`` for a single-model server, so this is informational only.
 DEFAULT_LOCAL_MODEL = "local-model"
-
-# The UI label prefix for a local llama.cpp model (parallels the old ``ollama/`` convention). A label
-# is either a hosted Pydantic AI string (``provider:model`` — only via the AGENT_MODEL escape hatch)
-# or ``local/<name>`` for a llama.cpp model.
-LOCAL_PREFIX = "local/"
 
 
 def _local_settings() -> ModelSettings | None:
@@ -188,7 +190,7 @@ def is_vision_capable(label: str) -> bool:
     the "this model may not be able to see images" note attached to uploads, never any hard behaviour.
     """
     label = (label or "").strip()
-    overrides = {m.strip() for m in os.getenv("VISION_MODELS", "").split(",") if m.strip()}
+    overrides = env_labels("vision")
     if label in overrides:
         return True
     return not any(label.startswith(prefix) for prefix in NON_VISION_PREFIXES)

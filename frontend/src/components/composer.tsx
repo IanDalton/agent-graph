@@ -20,7 +20,8 @@ import { Button } from "@/components/ui/button";
 import { Popover } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
-import { ModeIcon } from "@/components/modeicon";
+import { readFileAsUpload } from "@/lib/readfile";
+import { ModeIcon, MODE_OPTIONS } from "@/components/modeicon";
 import { useApp } from "@/state/appcontext";
 import type { Attachment, Mode } from "@/types";
 
@@ -51,30 +52,10 @@ function inferMime(file: File): string {
   }
 }
 
-/** Read a File into an {@link Attachment} with base64 `data` (the "data:…;base64," prefix stripped). */
-function readAsAttachment(file: File): Promise<Attachment> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result);
-      const comma = result.indexOf(",");
-      resolve({
-        filename: file.name,
-        mime_type: inferMime(file),
-        data: comma >= 0 ? result.slice(comma + 1) : result,
-      });
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
-
-/** The agent modes a conversation can be switched to (mirrors Canvas's new-chat picker). */
-const MODE_OPTIONS: { mode: Mode; label: string }[] = [
-  { mode: "regular", label: "Regular chat" },
-  { mode: "research", label: "Deep research" },
-  { mode: "swarm", label: "Agent swarm" },
-];
+/** Read a File into an {@link Attachment} with base64 `data` (the "data:…;base64," prefix
+ *  stripped), using the extension-aware mime fallback above. */
+const readAsAttachment = (file: File): Promise<Attachment> =>
+  readFileAsUpload(file, inferMime(file));
 
 /** A mode-switch chip: shows the active conversation's mode and switches it on select.
  *  Each option carries its own icon, so it can't reuse the single-icon ControlChip. */
@@ -233,11 +214,11 @@ export function Composer({
     setModel,
     effort,
     setEffort,
-    conversations,
+    activeConversation,
     activeId,
     setConversationMode,
   } = useApp();
-  const activeMode = conversations.find((c) => c.conversation_id === activeId)?.mode ?? "regular";
+  const activeMode = activeConversation?.mode ?? "regular";
   const [text, setText] = useState("");
   const [files, setFiles] = useState<Attachment[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);

@@ -15,10 +15,14 @@ import { cn } from "@/lib/utils";
 import type { Attachment, ChatMessage, Step } from "@/types";
 import { ToolChip } from "@/components/toolchip";
 import { Markdown } from "@/components/markdown";
+import { useCopyToClipboard } from "@/components/ui/copybutton";
 import { useApp } from "@/state/appcontext";
+import { DISPATCH_TOOLS, isInternalStep } from "@/lib/stepvisibility";
+import { DispatchPill } from "@/swarm/dispatchpill";
 
-/** A collapsible reasoning run — one segment of the agent's thinking between tool calls. */
-function ThinkingBlock({ text }: { text: string }) {
+/** A collapsible reasoning run — one segment of the agent's thinking between tool calls.
+ *  Shared with the swarm step renderer (SwarmStepItem). */
+export function ThinkingBlock({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="rounded-xl border border-white/10 bg-slate-900/40 text-xs text-muted-foreground">
@@ -43,8 +47,9 @@ function ThinkingBlock({ text }: { text: string }) {
 }
 
 /** The artifact card: a big tap target dropped into the chat when the agent creates
- *  (or revises) a document. Clicking it spotlights the document in the side panel. */
-function DocumentCard({
+ *  (or revises) a document. Clicking it spotlights the document in the side panel.
+ *  Shared with the swarm step renderer (SwarmStepItem). */
+export function DocumentCard({
   step,
 }: {
   step: Extract<Step, { kind: "document" }>;
@@ -122,8 +127,9 @@ function AttachmentThumbs({ attachments }: { attachments: Attachment[] }) {
   );
 }
 
-/** A small "using/saved skill X" chip, dropped into the chain when the agent uses or authors a skill. */
-function SkillChip({ step }: { step: Extract<Step, { kind: "skill" }> }) {
+/** A small "using/saved skill X" chip, dropped into the chain when the agent uses or authors
+ *  a skill. Shared with the swarm step renderer (SwarmStepItem). */
+export function SkillChip({ step }: { step: Extract<Step, { kind: "skill" }> }) {
   const label = step.action === "created" ? "Saved skill" : "Using skill";
   return (
     <div className="inline-flex items-center gap-2 self-start rounded-xl border border-primary/20 bg-primary/5 px-2.5 py-1.5 text-xs">
@@ -136,6 +142,15 @@ function SkillChip({ step }: { step: Extract<Step, { kind: "skill" }> }) {
 
 /** Renders one node of the chronological chain in arrival order. */
 function StepItem({ step }: { step: Step }) {
+  const { showDebug } = useApp();
+  // Reading mode: dispatch-tool steps (rare outside swarm, but kept uniform) collapse to a
+  // summary pill; everything else `isInternalStep` flags (thinking, generic tool chips) is hidden.
+  if (!showDebug) {
+    if (step.kind === "tool" && DISPATCH_TOOLS.has(step.tool.toolName ?? "")) {
+      return <DispatchPill step={step} />;
+    }
+    if (isInternalStep(step)) return null;
+  }
   if (step.kind === "thinking") {
     if (!step.text.trim()) return null;
     return <ThinkingBlock text={step.text} />;
@@ -174,24 +189,20 @@ function MessageActions({
   content: string;
   onRegenerate?: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
-
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard may be unavailable (insecure context); silently ignore.
-    }
-  };
+  const { copied, copy } = useCopyToClipboard();
 
   const btn =
     "rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-white/5 hover:text-foreground";
 
   return (
     <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
-      <button type="button" onClick={copy} aria-label="Copy" title="Copy" className={btn}>
+      <button
+        type="button"
+        onClick={() => copy(content)}
+        aria-label="Copy"
+        title="Copy"
+        className={btn}
+      >
         {copied ? (
           <Check className="size-3.5 text-emerald-500" />
         ) : (
@@ -213,24 +224,32 @@ function MessageActions({
   );
 }
 
-export function ChatBubble({
+/** Memoized: the useChat reducer preserves the identity of untouched messages, so a streaming
+ *  delta re-renders only the in-flight bubble instead of (and re-parsing markdown for) every
+ *  bubble in the conversation. Callers must keep `renderSteps` referentially stable per message. */
+export const ChatBubble = React.memo(function ChatBubble({
   message,
   onRegenerate,
-  renderStep,
   renderSteps,
 }: {
   message: ChatMessage;
   /** Provided only for the latest assistant turn (re-runs the last prompt). */
   onRegenerate?: () => void;
-  /** Optional custom renderer for a single step. If not provided, uses default StepItem. */
-  renderStep?: (step: Step) => React.ReactNode;
-  /** Optional custom renderer for the WHOLE steps array (overrides renderStep). Lets a mode
-   *  group steps — e.g. swarm wraps each sub-agent's contiguous run in a coloured bubble. */
+  /** Optional custom renderer for the WHOLE steps array. Lets a mode group steps —
+   *  e.g. swarm wraps each sub-agent's contiguous run in a coloured bubble. */
   renderSteps?: (steps: Step[]) => React.ReactNode;
 }) {
+  const { showDebug } = useApp();
   const isUser = message.role === "user";
   const steps = message.steps ?? [];
-  const empty = !message.content && steps.length === 0;
+  // In reading mode, filtered-out steps (thinking / generic tool chips) don't count as visible
+  // output — otherwise a live turn spending its whole time in hidden tool calls would show nothing
+  // at all until the first text delta, looking frozen. When showDebug is true this is exactly
+  // `steps.length`, so the debug-on rendering is unchanged.
+  const visibleStepCount = showDebug
+    ? steps.length
+    : steps.filter((s) => !isInternalStep(s)).length;
+  const empty = !message.content && visibleStepCount === 0;
   // A finished assistant turn is "complete" once it has produced *something* — normally answer
   // content, but also a thinking-only turn (steps but no text): the backend's empty-answer fallback
   // (see main.stream_run) keeps that case rare, but the guard ensures such a turn still renders as
@@ -255,9 +274,7 @@ export function ChatBubble({
           ) : (
             <div className="space-y-1.5">
               {steps.map((s) => (
-                <React.Fragment key={s.id}>
-                  {renderStep ? renderStep(s) : <StepItem step={s} />}
-                </React.Fragment>
+                <StepItem key={s.id} step={s} />
               ))}
             </div>
           ))}
@@ -290,4 +307,4 @@ export function ChatBubble({
       </div>
     </div>
   );
-}
+});

@@ -41,16 +41,6 @@ class StoreFactArgs(BaseModel):
     )
 
 
-class FactDetail(BaseModel):
-    """A stored fact as exposed to the web UI's Facts tab."""
-
-    fact_id: str
-    text: str
-    important: bool = True
-    created_at: str | None = None
-    updated_at: str | None = None
-
-
 class MemoryHit(BaseModel):
     """A single retrieved piece of memory (a past message or a stored fact)."""
 

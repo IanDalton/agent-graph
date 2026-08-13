@@ -98,6 +98,21 @@ def test_launch_command_flags() -> None:
     assert "-hf unsloth/Qwen3-8B-GGUF:Q4_K_M" in cmd_hf
 
 
+def test_launch_argv_chat_template_override() -> None:
+    r = rec.recommend(_gpu(24564), size_bytes=int(4.9e9), config=CFG_8B, filename="m.gguf")
+    # No override → no jinja/template flags (the embedded template is used).
+    plain = rec.launch_argv("/models/m.gguf", r)
+    assert "--chat-template-file" not in plain and "--jinja" not in plain
+    # With an override → --jinja + the sidecar path are injected.
+    argv = rec.launch_argv("/models/m.gguf", r, chat_template_path="/models/m.chat_template.jinja")
+    assert "--jinja" in argv
+    i = argv.index("--chat-template-file")
+    assert argv[i + 1] == "/models/m.chat_template.jinja"
+    assert "--chat-template-file /models/m.chat_template.jinja" in (
+        rec.launch_command("/models/m.gguf", r, chat_template_path="/models/m.chat_template.jinja")
+    )
+
+
 def test_launch_argv_matches_command() -> None:
     r = rec.recommend(_gpu(24564), size_bytes=int(4.9e9), config=CFG_8B, filename="m.gguf")
     argv = rec.launch_argv("/models/m.gguf", r, alias="local/m")

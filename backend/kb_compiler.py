@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import io
 import logging
 import os
@@ -144,7 +143,7 @@ def _pdf_to_text(b64: str) -> str:
             except Exception:  # noqa: BLE001 — a single bad page shouldn't drop the whole doc.
                 continue
         return "\n".join(parts).strip()
-    except (binascii.Error, ValueError, Exception):  # noqa: BLE001 — unreadable PDF → no text.
+    except Exception:  # noqa: BLE001 — unreadable PDF → no text.
         logger.warning("PDF text extraction failed", exc_info=True)
         return ""
 
@@ -159,16 +158,6 @@ def _source_text(row: dict[str, Any]) -> str:
             return _pdf_to_text(content)
         return ""  # other binary (images, etc.) — no text to summarize
     return content
-
-
-async def _embed(embedder: Embedder, text: str) -> list[float] | None:
-    if embedder is None or not getattr(embedder, "enabled", False):
-        return None
-    try:
-        return await embedder.embed(text)
-    except Exception:  # noqa: BLE001 — embedding is best-effort; degrade to LIKE search.
-        logger.warning("embedding a KB page failed", exc_info=True)
-        return None
 
 
 def _resolve_wikilinks(body: str, title_to_id: dict[str, str]) -> tuple[str, list[str]]:
@@ -237,7 +226,7 @@ async def _summarize_source(
     sbody = _compose(summary.description, summary.content)
     summary_id = await repo.upsert_kb_page(
         db, user_id, project_id, "summary", summary_title, sbody,
-        embedding=await _embed(embedder, sbody),
+        embedding=await embedder.embed(sbody),
     )
     await repo.clear_kb_edges(db, user_id, src_id, "HAS_SUMMARY")
     await repo.create_kb_edge(db, user_id, "HAS_SUMMARY", src_id, summary_id)
@@ -280,7 +269,7 @@ async def _master_synthesis(
             return
         body = _compose(description, content)
         page_id = await repo.upsert_kb_page(
-            db, user_id, project_id, page_type, title, body, embedding=await _embed(embedder, body)
+            db, user_id, project_id, page_type, title, body, embedding=await embedder.embed(body)
         )
         for st in srcs:
             sid = state.source_id_of_title.get(st)
@@ -359,7 +348,7 @@ async def _refresh_index(
         return
     body = "**Overview of this project's knowledge base.**\n\n" + "\n\n".join(sections)
     await repo.upsert_kb_page(
-        db, user_id, project_id, "index", "Index", body, embedding=await _embed(embedder, body)
+        db, user_id, project_id, "index", "Index", body, embedding=await embedder.embed(body)
     )
 
 
@@ -369,7 +358,6 @@ async def compile_project_kb(
     user_id: str,
     project_id: str,
     model: str | None = None,
-    full: bool = False,
 ) -> None:
     """Compile a project's knowledge base from its source documents. Best-effort: never raises.
 
@@ -421,7 +409,7 @@ async def compile_project_kb(
         await repo.set_project_kb_status(
             db, user_id, project_id, "idle", compiled_at=datetime.now(timezone.utc).isoformat()
         )
-        logger.info("compiled knowledge base for project %s (full=%s)", project_id, full)
+        logger.info("compiled knowledge base for project %s", project_id)
     except Exception:  # noqa: BLE001 — KB compilation is best-effort; never crash the caller.
         logger.warning("knowledge-base compilation for project %s failed", project_id, exc_info=True)
         try:
@@ -439,12 +427,12 @@ _debounce_tasks: dict[tuple[str, str], "asyncio.Task[None]"] = {}
 
 
 async def _run_compile(
-    user_id: str, project_id: str, client_factory: _ClientFactory, full: bool
+    user_id: str, project_id: str, client_factory: _ClientFactory
 ) -> None:
     """Open a fresh per-user client (API endpoints use short-lived clients) and run one compile."""
     try:
         async with client_factory(user_id, ensure=True) as db:
-            await compile_project_kb(db, user_id, project_id, full=full)
+            await compile_project_kb(db, user_id, project_id)
     except Exception:  # noqa: BLE001 — background task; swallow so it can't surface anywhere.
         logger.warning("background KB compile for project %s failed", project_id, exc_info=True)
 
@@ -454,7 +442,6 @@ async def _debounced(
     user_id: str,
     project_id: str,
     client_factory: _ClientFactory,
-    full: bool,
     delay: float,
 ) -> None:
     try:
@@ -464,7 +451,7 @@ async def _debounced(
     # Past the debounce window: drop ourselves so a later upload schedules a fresh run (and is not
     # cancelled by us mid-compile).
     _debounce_tasks.pop(key, None)
-    await _run_compile(user_id, project_id, client_factory, full)
+    await _run_compile(user_id, project_id, client_factory)
 
 
 def schedule_kb_compile(
@@ -472,13 +459,12 @@ def schedule_kb_compile(
     project_id: str,
     client_factory: _ClientFactory,
     *,
-    full: bool = False,
     delay: float | None = None,
 ) -> None:
     """Schedule a (debounced) background KB compile for a project. No-op when disabled.
 
     Called best-effort from the upload endpoint. ``delay`` defaults to the debounce window; the
-    manual "Rebuild" path passes ``delay=0, full=True`` to run promptly. Requires a running event
+    manual "Rebuild" path passes ``delay=0`` to run promptly. Requires a running event
     loop (always true under the API server); if none is running it logs and returns.
     """
     if not KB_COMPILE_ENABLED:
@@ -490,7 +476,7 @@ def schedule_kb_compile(
         existing.cancel()
     try:
         task = asyncio.create_task(
-            _debounced(key, user_id, project_id, client_factory, full, wait)
+            _debounced(key, user_id, project_id, client_factory, wait)
         )
     except RuntimeError:  # no running loop (e.g. called outside the server) — nothing to schedule on
         logger.debug("no event loop to schedule KB compile for project %s", project_id)

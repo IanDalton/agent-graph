@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/api/client";
+import { readFileAsUpload } from "@/lib/readfile";
 import { useApp } from "@/state/appcontext";
 import { DocumentView } from "@/panes/documentspane";
 import type { DocumentMeta, ProjectKb } from "@/types";
@@ -24,27 +25,6 @@ const isKbPage = (d: DocumentMeta) => !!d.kind && KB_PAGE_KINDS.has(d.kind);
 /** Human label for a KB page kind, e.g. "KbConcept" -> "Concept". */
 const kbKindLabel = (kind?: string) =>
   (kind || "Page").replace(/^Kb/, "") || "Page";
-
-/** Read a File into the {filename, mime_type, data(base64)} shape the upload endpoint expects. */
-function readAsUpload(
-  file: File
-): Promise<{ filename: string; mime_type: string; data: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error);
-    reader.onload = () => {
-      const result = String(reader.result);
-      // strip the "data:<mime>;base64," prefix → raw base64 payload
-      const data = result.slice(result.indexOf(",") + 1);
-      resolve({
-        filename: file.name,
-        mime_type: file.type || "application/octet-stream",
-        data,
-      });
-    };
-    reader.readAsDataURL(file);
-  });
-}
 
 function ProjectSystemPromptRow({ projectId }: { projectId: string }) {
   const { projects, setProjectSystemPrompt } = useApp();
@@ -75,9 +55,8 @@ function ProjectSystemPromptRow({ projectId }: { projectId: string }) {
 /** Shown in the Context tab when the active conversation belongs to a project: the project's
  *  system prompt and its reference documents (upload, open, mark global, delete). */
 export function ProjectCard() {
-  const { activeId, conversations, projects, userId } = useApp();
-  const conv = conversations.find((c) => c.conversation_id === activeId);
-  const projectId = conv?.project_id ?? null;
+  const { activeConversation, projects, userId } = useApp();
+  const projectId = activeConversation?.project_id ?? null;
   const project = projects.find((p) => p.project_id === projectId) ?? null;
 
   const [docs, setDocs] = useState<DocumentMeta[]>([]);
@@ -144,7 +123,7 @@ export function ProjectCard() {
     setUploading(true);
     try {
       for (const file of Array.from(files)) {
-        const upload = await readAsUpload(file);
+        const upload = await readFileAsUpload(file);
         await api.uploadProjectDocument(projectId, userId, upload);
       }
       load();

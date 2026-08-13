@@ -1,8 +1,11 @@
 import { useState } from "react";
-import { Check, Loader2 } from "lucide-react";
+import { Check, ChevronRight, Loader2 } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Markdown } from "@/components/markdown";
+import { DocumentCard, SkillChip } from "@/components/chatbubble";
+import { useApp } from "@/state/appcontext";
 import type { AgentRef, ChatMessage, Step } from "@/types";
 import { AgentBubble } from "./agentbubble";
 import { SwarmStepItem } from "./swarmstepitem";
@@ -45,29 +48,35 @@ function coalesce(steps: Step[]): Step[] {
   return out;
 }
 
-function laneSteps(lane: AgentLane) {
-  return coalesce(lane.steps).map((s) => <SwarmStepItem key={s.id} step={s} />);
+function laneSteps(lane: AgentLane, forceVisible?: boolean) {
+  return coalesce(lane.steps).map((s) => (
+    <SwarmStepItem key={s.id} step={s} forceVisible={forceVisible} />
+  ));
 }
 
 /** Renders one parallel phase (the concurrent sub-agents between two orchestrator steps) in a
  *  SHARED space instead of a wall of interleaved bubbles: a single bubble for one agent, columns
  *  for a few, and a tabbed switcher for many. Per-agent running state comes from the turn's
- *  `agents` map; each lane keeps its own colour (shared with the flow diagram). */
-export function ParallelAgents({
+ *  `agents` map; each lane keeps its own colour (shared with the flow diagram). This is the
+ *  debug-on rendering — pixel-identical to before the reading-mode toggle existed; `forceVisible`
+ *  (unset here in the normal debug-on call) is threaded through only when `CollapsedPhase` renders
+ *  this as its explicitly-expanded view, so the full lane detail shows regardless of the global
+ *  toggle. */
+function FullLanes({
   lanes,
-  agents,
+  isRunning,
+  forceVisible,
 }: {
   lanes: AgentLane[];
-  agents?: ChatMessage["agents"];
+  isRunning: (id: string) => boolean;
+  forceVisible?: boolean;
 }) {
-  const isRunning = (id: string) => agents?.[id]?.running ?? false;
-
   // One agent → a plain bubble, no extra chrome.
   if (lanes.length === 1) {
     const lane = lanes[0];
     return (
       <AgentBubble agent={lane.agent} running={isRunning(lane.agent.instanceId)}>
-        {laneSteps(lane)}
+        {laneSteps(lane, forceVisible)}
       </AgentBubble>
     );
   }
@@ -83,7 +92,7 @@ export function ParallelAgents({
             running={isRunning(lane.agent.instanceId)}
             className="min-w-0"
           >
-            {laneSteps(lane)}
+            {laneSteps(lane, forceVisible)}
           </AgentBubble>
         ))}
       </div>
@@ -92,16 +101,141 @@ export function ParallelAgents({
 
   // Many agents → a tabbed switcher: chips with status + tool count, one trace shown at a time.
   return (
-    <TabbedLanes lanes={lanes} isRunning={isRunning} />
+    <TabbedLanes lanes={lanes} isRunning={isRunning} forceVisible={forceVisible} />
   );
 }
 
-function TabbedLanes({
+/** The final `agent_text` step of a (coalesced) lane — the specialist's report — or null. */
+function finalReport(lane: AgentLane): Extract<Step, { kind: "agent_text" }> | null {
+  const coalesced = coalesce(lane.steps);
+  for (let i = coalesced.length - 1; i >= 0; i--) {
+    const s = coalesced[i];
+    if (s.kind === "agent_text" && s.text.trim()) return s;
+  }
+  return null;
+}
+
+/** One collapsed-phase row: colour dot, name, tool count, running/done indicator, plus everything
+ *  the plan guarantees stays visible without expanding — the lane's skill chips, document cards,
+ *  and final report (agent_text) — rendered below the strip. */
+function LaneSummaryRow({ lane, running }: { lane: AgentLane; running: boolean }) {
+  const color = colorForAgent(lane.agent.agentId);
+  const tools = toolCount(lane.steps);
+  const report = finalReport(lane);
+  const skills = lane.steps.filter(
+    (s): s is Extract<Step, { kind: "skill" }> => s.kind === "skill"
+  );
+  const documents = lane.steps.filter(
+    (s): s is Extract<Step, { kind: "document" }> => s.kind === "document"
+  );
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center gap-2 rounded-md border border-white/5 bg-slate-900/30 px-2.5 py-1.5 text-xs">
+        <span className={cn("inline-block size-2 shrink-0 rounded-full", color.dot)} />
+        <span className={cn("truncate font-medium font-mono", color.text)}>
+          {lane.agent.name || lane.agent.agentId}
+        </span>
+        {tools > 0 && (
+          <span className="rounded bg-white/10 px-1 text-[10px] text-muted-foreground">
+            {tools} {tools === 1 ? "tool" : "tools"}
+          </span>
+        )}
+        <span className="ml-auto shrink-0">
+          {running ? (
+            <Loader2 className="size-3 animate-spin text-muted-foreground" />
+          ) : (
+            <Check className="size-3 text-emerald-500" />
+          )}
+        </span>
+      </div>
+      {skills.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {skills.map((s) => (
+            <SkillChip key={s.id} step={s} />
+          ))}
+        </div>
+      )}
+      {documents.map((d) => (
+        <DocumentCard key={d.id} step={d} />
+      ))}
+      {report && (
+        <div className="prose prose-invert prose-sm max-w-none rounded-lg border border-white/10 bg-slate-900/40 px-2.5 py-2 text-xs">
+          <Markdown>{report.text}</Markdown>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Reading-mode view of a parallel phase: one collapsed summary strip per lane (colour dot, name,
+ *  tool count, running/done state, and the specialist's final report). A chevron expands the whole
+ *  phase back to the full-lane view. Collapsed by default; local state so each phase toggles
+ *  independently, and it resets to collapsed whenever the toggle flips back off (this component
+ *  only mounts while `showDebug` is off, so it remounts fresh each time). */
+function CollapsedPhase({
   lanes,
   isRunning,
 }: {
   lanes: AgentLane[];
   isRunning: (id: string) => boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div className="space-y-1.5">
+      <button
+        type="button"
+        onClick={() => setExpanded((o) => !o)}
+        className="flex w-full items-center gap-2 rounded-lg border border-white/5 bg-white/[0.02] px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-white/5"
+      >
+        <ChevronRight
+          className={cn("size-3 shrink-0 transition-transform", expanded && "rotate-90")}
+        />
+        <span>{lanes.length} {lanes.length === 1 ? "agent" : "agents"}</span>
+      </button>
+      {expanded ? (
+        // Explicitly expanded: show the full lanes as if debug were on, so the "N tools" badge's
+        // steps are actually revealed instead of staying filtered by the (still-off) global toggle.
+        <FullLanes lanes={lanes} isRunning={isRunning} forceVisible />
+      ) : (
+        <div className="space-y-1.5 pl-1">
+          {lanes.map((lane) => (
+            <LaneSummaryRow
+              key={lane.agent.instanceId}
+              lane={lane}
+              running={isRunning(lane.agent.instanceId)}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ParallelAgents({
+  lanes,
+  agents,
+}: {
+  lanes: AgentLane[];
+  agents?: ChatMessage["agents"];
+}) {
+  const { showDebug } = useApp();
+  const isRunning = (id: string) => agents?.[id]?.running ?? false;
+
+  if (!showDebug) {
+    return <CollapsedPhase lanes={lanes} isRunning={isRunning} />;
+  }
+
+  return <FullLanes lanes={lanes} isRunning={isRunning} />;
+}
+
+function TabbedLanes({
+  lanes,
+  isRunning,
+  forceVisible,
+}: {
+  lanes: AgentLane[];
+  isRunning: (id: string) => boolean;
+  forceVisible?: boolean;
 }) {
   // Controlled so each chip knows whether it's the active one and can highlight itself.
   const [active, setActive] = useState(lanes[0].agent.instanceId);
@@ -133,7 +267,7 @@ function TabbedLanes({
                 color.bg
               )}
             >
-              {laneSteps(lane)}
+              {laneSteps(lane, forceVisible)}
             </div>
           </TabsContent>
         );

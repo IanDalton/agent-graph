@@ -31,6 +31,7 @@ from backend.schemas.skill_schemas import (
     SaveSkillResult,
     SkillContent,
 )
+from backend.streaming import tool_call_payload
 
 logger = logging.getLogger("agent_graph.skills")
 
@@ -56,17 +57,14 @@ def skill_use_frame(tool_name: str | None, args: Any) -> dict[str, Any] | None:
 
     Lets the UI surface "Using skill X" / "Saved skill X" the moment the agent invokes a skill
     (parallel to the ``document`` frames emitted after create_document). ``args`` is the tool call's
-    arguments; handles both the flat ``{"name": ...}`` and nested ``{"args": {"name": ...}}`` shapes
-    Pydantic AI may produce (same defensive read as ``main._document_events`` does for
-    update_document).
+    arguments; :func:`backend.streaming.tool_call_payload` handles both the flat ``{"name": ...}``
+    and nested ``{"args": {"name": ...}}`` shapes Pydantic AI may produce (the same defensive read
+    ``main._document_events`` does for update_document).
     """
     action = {"load_skill": "used", "save_skill": "created"}.get(tool_name or "")
     if action is None:
         return None
-    data = args if isinstance(args, dict) else {}
-    inner = data.get("args")
-    if isinstance(inner, dict):
-        data = inner
+    data = tool_call_payload(args)
     name = str(data.get("name") or "").strip()
     if not name:
         return None

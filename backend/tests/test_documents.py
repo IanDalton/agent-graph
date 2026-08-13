@@ -225,7 +225,7 @@ def test_jsonable_handles_models_inside_containers() -> None:
     frame killed the SSE stream (TypeError: DocumentInfo is not JSON serializable)."""
     import json
 
-    from backend.main import _jsonable
+    from backend.serialization import _jsonable
     from backend.schemas.document_schemas import DocumentInfo
 
     payload = [

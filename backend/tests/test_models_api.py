@@ -48,6 +48,37 @@ def test_search_monkeypatched(client, monkeypatch) -> None:
     monkeypatch.setattr("backend.api.hf_models.search", fake_search)
     rows = client.get("/api/models/search?query=qwen").json()
     assert rows[0]["repo_id"] == "unsloth/Qwen3-8B-GGUF"
+    # Search results carry heuristic capability flags (Qwen3 → reasoning + tools).
+    caps = rows[0]["capabilities"]
+    assert caps["reasoning"] is True and caps["tools"] is True
+
+
+def test_search_capabilities_from_tags(client, monkeypatch) -> None:
+    async def fake_search(query: str, **_k: Any):
+        return [
+            {
+                "repo_id": "acme/opaque-gguf",
+                "downloads": 1,
+                "likes": 0,
+                "last_modified": "",
+                "gated": False,
+                "tags": ["image-text-to-text"],
+                "pipeline_tag": "image-text-to-text",
+            }
+        ]
+
+    monkeypatch.setattr("backend.api.hf_models.search", fake_search)
+    rows = client.get("/api/models/search?query=x").json()
+    assert rows[0]["capabilities"]["vision"] is True
+
+
+def test_local_models_carry_capabilities(client) -> None:
+    # Drop a VL GGUF on disk; the manifest scan + API should flag vision from the filename.
+    import backend.models.library as lib
+
+    (lib.models_dir() / "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf").write_bytes(b"GGUF")
+    rows = client.get("/api/models").json()
+    assert rows and rows[0]["capabilities"]["vision"] is True
 
 
 def test_repo_files_have_fit_badges(client, monkeypatch) -> None:

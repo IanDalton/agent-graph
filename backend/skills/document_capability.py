@@ -41,6 +41,23 @@ logger = logging.getLogger("agent_graph.documents")
 _SNIPPET_CHARS = 1500
 
 
+def _row_to_content(row: dict, document_id: str, **extra: object) -> DocumentContent:
+    """Build a DocumentContent from a repo row (shared by read_document/read_project_document).
+
+    ``extra`` carries the fields only one caller surfaces (project_id/is_global for the project
+    reader); everything else keeps its model default.
+    """
+    return DocumentContent(
+        document_id=row.get("document_id", document_id),
+        title=row.get("title") or "",
+        mime_type=row.get("mime_type") or "text/markdown",
+        content=row.get("content") or "",
+        created_at=row.get("created_at"),
+        updated_at=row.get("updated_at"),
+        **extra,
+    )
+
+
 def _row_to_info(row: dict) -> DocumentInfo:
     return DocumentInfo(
         document_id=row.get("document_id", ""),
@@ -139,14 +156,7 @@ async def read_document(ctx: RunContext[GraphDependencies], document_id: str) ->
             f"No document with id {document_id!r} for this user. "
             "Use list_documents to find the correct document_id."
         )
-    return DocumentContent(
-        document_id=row.get("document_id", document_id),
-        title=row.get("title") or "",
-        mime_type=row.get("mime_type") or "text/markdown",
-        content=row.get("content") or "",
-        created_at=row.get("created_at"),
-        updated_at=row.get("updated_at"),
-    )
+    return _row_to_content(row, document_id)
 
 
 @documents_capability.tool
@@ -186,15 +196,8 @@ async def read_project_document(
             f"No document with id {document_id!r} for this user. "
             "Use list_project_documents or search_project_documents to find the correct id."
         )
-    return DocumentContent(
-        document_id=row.get("document_id", document_id),
-        project_id=row.get("project_id"),
-        is_global=bool(row.get("is_global")),
-        title=row.get("title") or "",
-        mime_type=row.get("mime_type") or "text/markdown",
-        content=row.get("content") or "",
-        created_at=row.get("created_at"),
-        updated_at=row.get("updated_at"),
+    return _row_to_content(
+        row, document_id, project_id=row.get("project_id"), is_global=bool(row.get("is_global"))
     )
 
 

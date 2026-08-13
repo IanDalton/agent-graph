@@ -12,7 +12,6 @@ with the docker-compose defaults baked in, so a fresh checkout works out of the 
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import os
@@ -23,6 +22,7 @@ import httpx
 from dotenv import load_dotenv
 
 from backend.embeddings import embedding_dimension
+from backend.http_retry import request_with_retry
 
 load_dotenv()
 
@@ -117,10 +117,6 @@ class ArcadeClient:
         # ArcadeDB returns {"result": [...]} for both command and query.
         return resp.json().get("result", [])
 
-    def _backoff(self, attempt: int) -> float:
-        """Exponential backoff for ``attempt`` (0-based), capped at ``retry_max_delay``."""
-        return min(self.retry_base_delay * (2 ** attempt), self.retry_max_delay)
-
     async def _request_with_retry(self, path: str, body: dict[str, Any]) -> httpx.Response:
         """POST ``body`` to ``path``, retrying transient failures with capped exponential backoff.
 
@@ -128,40 +124,19 @@ class ArcadeClient:
         or a connection/read transport error. Every other HTTP status is raised immediately. Each
         retry and the final give-up are logged so overload is visible instead of silent.
         """
-        last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                resp = await self._client.post(path, json=body)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    logger.warning(
-                        "ArcadeDB transport error on %s (attempt %d/%d): %s; retrying",
-                        path, attempt + 1, self.max_retries + 1, exc,
-                    )
-                    await asyncio.sleep(self._backoff(attempt))
-                    continue
-                break
-
-            if resp.status_code != 503:
-                resp.raise_for_status()
-                return resp
-            last_exc = httpx.HTTPStatusError(
-                f"503 Service Unavailable for {path}", request=resp.request, response=resp
-            )
-            if attempt < self.max_retries:
-                logger.warning(
-                    "ArcadeDB 503 on %s (attempt %d/%d); retrying",
-                    path, attempt + 1, self.max_retries + 1,
-                )
-                await asyncio.sleep(self._backoff(attempt))
-
-        assert last_exc is not None  # loop ran at least once
-        logger.error(
-            "ArcadeDB request to %s failed after %d attempt(s): %s",
-            path, self.max_retries + 1, last_exc,
+        return await request_with_retry(
+            lambda: self._client.post(path, json=body),
+            max_retries=self.max_retries,
+            base_delay=self.retry_base_delay,
+            max_delay=self.retry_max_delay,
+            retryable_status=lambda status: status == 503,
+            logger=logger,
+            label="ArcadeDB",
+            target=path,
+            log_status_retries=True,
+            log_give_up=True,
+            status_error_message=f"503 Service Unavailable for {path}",
         )
-        raise last_exc
 
     async def _server_command(self, command: str) -> dict[str, Any]:
         """Run a server-level command (``create database``, ``drop database``, ...).
@@ -221,6 +196,10 @@ class ArcadeClient:
             # One vertex per run: the serialized Pydantic AI messages (tool calls + returns
             # included) for faithful conversation replay. See repository.append_run_messages.
             "CREATE VERTEX TYPE RunMessages IF NOT EXISTS",
+            # One vertex per completed assistant turn: the JSON frames of its stream (thinking/
+            # tool_call/tool_result/text/…), joined to Message rows via turn_id, so the web UI can
+            # replay a turn's full agent activity after reload. See repository.append_turn_trace.
+            "CREATE VERTEX TYPE TurnTrace IF NOT EXISTS",
             "CREATE VERTEX TYPE Fact IF NOT EXISTS",
             "CREATE VERTEX TYPE LogEntry IF NOT EXISTS",
             # Agent-authored documents (reports, notes, code listings) surfaced in the web UI's
@@ -253,6 +232,8 @@ class ArcadeClient:
             "CREATE EDGE TYPE HAS_CONVERSATION IF NOT EXISTS",
             "CREATE EDGE TYPE HAS_MESSAGE IF NOT EXISTS",
             "CREATE EDGE TYPE HAS_RUN_MESSAGES IF NOT EXISTS",
+            # Links the Conversation to its per-turn stream traces.
+            "CREATE EDGE TYPE HAS_TURN_TRACE IF NOT EXISTS",
             "CREATE EDGE TYPE KNOWS IF NOT EXISTS",
             "CREATE EDGE TYPE LOGGED IF NOT EXISTS",
             "CREATE EDGE TYPE HAS_DOCUMENT IF NOT EXISTS",
@@ -285,6 +266,14 @@ class ArcadeClient:
             "CREATE INDEX IF NOT EXISTS ON RunMessages (run_id) UNIQUE",
             "CREATE PROPERTY RunMessages.conversation_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON RunMessages (conversation_id) NOTUNIQUE",
+            "CREATE PROPERTY TurnTrace.trace_id IF NOT EXISTS STRING",
+            "CREATE INDEX IF NOT EXISTS ON TurnTrace (trace_id) UNIQUE",
+            "CREATE PROPERTY TurnTrace.conversation_id IF NOT EXISTS STRING",
+            "CREATE INDEX IF NOT EXISTS ON TurnTrace (conversation_id) NOTUNIQUE",
+            "CREATE PROPERTY TurnTrace.turn_id IF NOT EXISTS STRING",
+            "CREATE INDEX IF NOT EXISTS ON TurnTrace (turn_id) NOTUNIQUE",
+            "CREATE PROPERTY TurnTrace.frames IF NOT EXISTS STRING",
+            "CREATE PROPERTY TurnTrace.created_at IF NOT EXISTS STRING",
             "CREATE PROPERTY Fact.fact_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON Fact (fact_id) UNIQUE",
             "CREATE PROPERTY LogEntry.log_id IF NOT EXISTS STRING",
@@ -329,6 +318,9 @@ class ArcadeClient:
             "CREATE INDEX IF NOT EXISTS ON Message (conversation_id) NOTUNIQUE",
             "CREATE PROPERTY Message.user_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON Message (user_id) NOTUNIQUE",
+            # Stamps the turn that produced this message so the reload path can join the TurnTrace.
+            # No index: only ever looked up via the owning Message row, never queried on its own.
+            "CREATE PROPERTY Message.turn_id IF NOT EXISTS STRING",
             "CREATE PROPERTY Fact.user_id IF NOT EXISTS STRING",
             "CREATE INDEX IF NOT EXISTS ON Fact (user_id) NOTUNIQUE",
             # Whether a fact is included in the agent's per-turn context. Default-true semantics:

@@ -1,23 +1,19 @@
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
+import { Eye, EyeOff } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useApp } from "@/state/appcontext";
 import { useChat } from "@/hooks/usechat";
 import { useStickyScroll } from "@/hooks/usestickyscroll";
 import { ChatBubble } from "@/components/chatbubble";
 import { Composer } from "@/components/composer";
-import { ModeIcon } from "@/components/modeicon";
-import { SwarmCanvas } from "@/panes/swarmcanvas";
-import type { Attachment, Conversation, Mode } from "@/types";
+import { ModeIcon, MODE_OPTIONS } from "@/components/modeicon";
+import { SwarmSteps } from "@/swarm/swarmsteps";
+import type { Attachment, ChatMessage, Conversation, Mode, Step } from "@/types";
 
 /** A message composed before a conversation exists (new-chat flow), replayed once on mount. */
 type PendingMessage = { text: string; attachments: Attachment[] };
-
-const MODE_OPTIONS: { mode: Mode; label: string; desc: string }[] = [
-  { mode: "regular", label: "Regular chat", desc: "Memory-backed assistant" },
-  { mode: "research", label: "Deep research", desc: "Multi-source, cited reports" },
-  { mode: "swarm", label: "Agent swarm", desc: "Orchestrates parallel sub-agents" },
-];
 
 /** Shown when pendingNewChat: mode picker cards above + composer below. Sending a message
  *  without picking a mode defaults to regular chat. */
@@ -72,12 +68,38 @@ function PendingCanvas({
   );
 }
 
+/** One chat row. Exists so the swarm `renderSteps` closure is memoized per message
+ *  (keyed on the message's `agents`), keeping the memoized ChatBubble's props stable
+ *  for untouched messages during streaming. */
+function MessageRow({
+  message,
+  swarm,
+  onRegenerate,
+}: {
+  message: ChatMessage;
+  swarm: boolean;
+  onRegenerate?: () => void;
+}) {
+  const renderSteps = useCallback(
+    (steps: Step[]) => <SwarmSteps steps={steps} agents={message.agents} />,
+    [message.agents]
+  );
+  return (
+    <ChatBubble
+      message={message}
+      renderSteps={swarm ? renderSteps : undefined}
+      onRegenerate={onRegenerate}
+    />
+  );
+}
+
 /**
- * The middle "Dynamic Canvas". Today only the Regular renderer exists; future modes
- * (Research timeline, Swarm task board, Council debate) will branch on
- * `conversation.mode` here, each its own component, without touching the shell.
+ * The middle "Dynamic Canvas" for an open conversation. Regular/research and swarm threads
+ * share this renderer — swarm mode only swaps in the swarm-aware step renderer and header
+ * fallback title; future modes (Council debate) will branch on `conversation.mode` in
+ * `Canvas` below, each its own component, without touching the shell.
  */
-function RegularCanvas({
+function ConversationCanvas({
   conversation,
   userId,
   onTurnComplete,
@@ -90,6 +112,8 @@ function RegularCanvas({
   autoSend?: PendingMessage;
   onAutoSent?: () => void;
 }) {
+  const swarm = conversation.mode === "swarm";
+  const { showDebug, setShowDebug } = useApp();
   const { messages, sending, send, stop, regenerate } = useChat(
     conversation.conversation_id,
     userId,
@@ -114,8 +138,17 @@ function RegularCanvas({
       <header className="flex items-center gap-2 border-b border-white/10 px-4 py-3">
         <ModeIcon mode={conversation.mode} className="size-4 text-muted-foreground" />
         <span className="text-sm font-medium">
-          {conversation.title ?? "Regular chat"}
+          {conversation.title ?? (swarm ? "Agent swarm" : "Regular chat")}
         </span>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="ml-auto size-7 text-muted-foreground hover:text-foreground"
+          title={showDebug ? "Hide internal steps" : "Show internal steps"}
+          onClick={() => setShowDebug(!showDebug)}
+        >
+          {showDebug ? <Eye className="size-4" /> : <EyeOff className="size-4" />}
+        </Button>
       </header>
 
       <ScrollArea className="flex-1" viewportRef={viewportRef}>
@@ -129,9 +162,10 @@ function RegularCanvas({
             const isLastAssistant =
               m.role === "assistant" && i === messages.length - 1;
             return (
-              <ChatBubble
+              <MessageRow
                 key={m.id}
                 message={m}
+                swarm={swarm}
                 onRegenerate={isLastAssistant && !sending ? regenerate : undefined}
               />
             );
@@ -148,8 +182,7 @@ function RegularCanvas({
 
 export function Canvas({ onTurnComplete }: { onTurnComplete: () => void }) {
   const {
-    conversations,
-    activeId,
+    activeConversation,
     userId,
     pendingNewChat,
     newConversation,
@@ -157,7 +190,7 @@ export function Canvas({ onTurnComplete }: { onTurnComplete: () => void }) {
     projects,
   } = useApp();
   const pendingMessageRef = useRef<PendingMessage | null>(null);
-  const conversation = conversations.find((c) => c.conversation_id === activeId);
+  const conversation = activeConversation;
 
   if (!conversation) {
     if (pendingNewChat) {
@@ -182,29 +215,14 @@ export function Canvas({ onTurnComplete }: { onTurnComplete: () => void }) {
   }
 
   // Keying by id resets per-conversation chat state cleanly when switching threads.
-  switch (conversation.mode) {
-    case "swarm":
-      return (
-        <SwarmCanvas
-          key={conversation.conversation_id}
-          conversation={conversation}
-          userId={userId}
-          onTurnComplete={onTurnComplete}
-          autoSend={pendingMessageRef.current ?? undefined}
-          onAutoSent={() => { pendingMessageRef.current = null; }}
-        />
-      );
-    case "regular":
-    default:
-      return (
-        <RegularCanvas
-          key={conversation.conversation_id}
-          conversation={conversation}
-          userId={userId}
-          onTurnComplete={onTurnComplete}
-          autoSend={pendingMessageRef.current ?? undefined}
-          onAutoSent={() => { pendingMessageRef.current = null; }}
-        />
-      );
-  }
+  return (
+    <ConversationCanvas
+      key={conversation.conversation_id}
+      conversation={conversation}
+      userId={userId}
+      onTurnComplete={onTurnComplete}
+      autoSend={pendingMessageRef.current ?? undefined}
+      onAutoSent={() => { pendingMessageRef.current = null; }}
+    />
+  );
 }

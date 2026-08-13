@@ -19,7 +19,6 @@ from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 
 from backend import marketplace
-from backend.db import repository as repo
 from backend.db.dependencies import GraphDependencies
 from backend.main import _capabilities_for_mode
 from backend.marketplace import _parse_frontmatter
@@ -71,17 +70,6 @@ def test_parse_frontmatter_tolerates_bad_yaml() -> None:
     # Malformed YAML degrades to bodyless rather than raising.
     assert meta == {}
     assert "body" in body
-
-
-# --------------------------------------------------------------------------- #
-# repo helpers
-# --------------------------------------------------------------------------- #
-def test_parse_skill_names_normalizes() -> None:
-    assert repo._parse_skill_names('["a", "b"]') == ["a", "b"]
-    assert repo._parse_skill_names(["a", "b"]) == ["a", "b"]
-    assert repo._parse_skill_names(None) == []
-    assert repo._parse_skill_names("") == []
-    assert repo._parse_skill_names("not json") == []
 
 
 # --------------------------------------------------------------------------- #
@@ -446,15 +434,13 @@ def _capability_ids(caps: list[Any]) -> set[str | None]:
 def test_skills_capability_always_present_for_non_swarm() -> None:
     # The Skills bundle (load_skill + save_skill) is always on for non-swarm modes — even with an
     # empty/absent library — so the agent can author its own first skill.
-    assert "Skills" in _capability_ids(_capabilities_for_mode("regular", "minimal", ["pdf"]))
-    assert "Skills" in _capability_ids(_capabilities_for_mode("regular", "minimal", []))
-    assert "Skills" in _capability_ids(_capabilities_for_mode("regular", "minimal", None))
-    assert "Skills" in _capability_ids(_capabilities_for_mode("research", "minimal", None))
+    assert "Skills" in _capability_ids(_capabilities_for_mode("regular", "minimal"))
+    assert "Skills" in _capability_ids(_capabilities_for_mode("research", "minimal"))
 
 
 def test_skills_capability_absent_in_swarm_mode() -> None:
     # Swarm is a pure router — it never gets the doing/skills tools, even with skills enabled.
-    assert "Skills" not in _capability_ids(_capabilities_for_mode("swarm", "minimal", ["pdf"]))
+    assert "Skills" not in _capability_ids(_capabilities_for_mode("swarm", "minimal"))
 
 
 # --------------------------------------------------------------------------- #

@@ -17,7 +17,6 @@ An optional ``HF_TOKEN`` env lifts rate limits and reaches gated/private repos.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import re
@@ -28,6 +27,8 @@ from typing import Any, Awaitable, Callable
 
 import httpx
 from dotenv import load_dotenv
+
+from backend.http_retry import client_or, request_with_retry
 
 load_dotenv()
 
@@ -100,35 +101,17 @@ class HuggingFaceClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    def _backoff(self, attempt: int) -> float:
-        return min(self.retry_base_delay * (2 ** attempt), self.retry_max_delay)
-
     async def _get_with_retry(self, url: str, *, params: dict[str, Any] | None = None) -> httpx.Response:
         """GET ``url``, retrying transport errors / 5xx with capped backoff; raises a final 4xx/5xx."""
-        last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                resp = await self._client.get(url, params=params)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    logger.warning(
-                        "hf transport error on %s (attempt %d/%d): %s; retrying",
-                        url, attempt + 1, self.max_retries + 1, exc,
-                    )
-                    await asyncio.sleep(self._backoff(attempt))
-                    continue
-                break
-            if resp.status_code >= 500 and attempt < self.max_retries:
-                last_exc = httpx.HTTPStatusError(
-                    f"{resp.status_code} from {url}", request=resp.request, response=resp
-                )
-                await asyncio.sleep(self._backoff(attempt))
-                continue
-            resp.raise_for_status()
-            return resp
-        assert last_exc is not None
-        raise last_exc
+        return await request_with_retry(
+            lambda: self._client.get(url, params=params),
+            max_retries=self.max_retries,
+            base_delay=self.retry_base_delay,
+            max_delay=self.retry_max_delay,
+            logger=logger,
+            label="hf",
+            target=url,
+        )
 
     async def search_gguf(
         self, query: str, *, limit: int = 30, sort: str = "downloads"
@@ -162,6 +145,9 @@ class HuggingFaceClient:
                     "likes": item.get("likes", 0),
                     "last_modified": item.get("lastModified") or item.get("last_modified") or "",
                     "gated": bool(item.get("gated")),
+                    # Kept so the API layer can derive capability icons (vision/reasoning/audio/tools).
+                    "tags": item.get("tags") or [],
+                    "pipeline_tag": item.get("pipeline_tag") or item.get("pipelineTag") or "",
                 }
             )
         return out
@@ -315,47 +301,34 @@ async def search(
     cached = _search_cache.get(key)
     if cached is not None and (time.time() - cached[0]) < _SEARCH_TTL_SECONDS:
         return cached[1]
-    own = client is None
-    hc = client or HuggingFaceClient()
-    try:
-        results = await hc.search_gguf(query, limit=limit, sort=sort)
-        _search_cache[key] = (time.time(), results)
-        return results
-    except Exception:  # noqa: BLE001 — a search hiccup must not break the UI.
-        logger.warning("hf search failed for %r", query, exc_info=True)
-        return []
-    finally:
-        if own:
-            await hc.aclose()
+    async with client_or(client, HuggingFaceClient) as hc:
+        try:
+            results = await hc.search_gguf(query, limit=limit, sort=sort)
+            _search_cache[key] = (time.time(), results)
+            return results
+        except Exception:  # noqa: BLE001 — a search hiccup must not break the UI.
+            logger.warning("hf search failed for %r", query, exc_info=True)
+            return []
 
 
 async def list_files(
     repo_id: str, revision: str = "main", *, client: HuggingFaceClient | None = None
 ) -> list[dict[str, Any]]:
     """List a repo's GGUF files. Tolerant → ``[]`` on any failure."""
-    own = client is None
-    hc = client or HuggingFaceClient()
-    try:
-        return await hc.list_gguf_files(repo_id, revision)
-    except Exception:  # noqa: BLE001
-        logger.warning("hf list_files failed for %r", repo_id, exc_info=True)
-        return []
-    finally:
-        if own:
-            await hc.aclose()
+    async with client_or(client, HuggingFaceClient) as hc:
+        try:
+            return await hc.list_gguf_files(repo_id, revision)
+        except Exception:  # noqa: BLE001
+            logger.warning("hf list_files failed for %r", repo_id, exc_info=True)
+            return []
 
 
 async def fetch_config(
     repo_id: str, revision: str = "main", *, client: HuggingFaceClient | None = None
 ) -> dict[str, Any] | None:
     """Fetch a repo's ``config.json``. Tolerant → ``None``."""
-    own = client is None
-    hc = client or HuggingFaceClient()
-    try:
+    async with client_or(client, HuggingFaceClient) as hc:
         return await hc.fetch_model_config(repo_id, revision)
-    finally:
-        if own:
-            await hc.aclose()
 
 
 __all__ = [

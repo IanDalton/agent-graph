@@ -16,7 +16,6 @@ context manager, and capped exponential-backoff retries on transient (transport 
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 import re
@@ -24,6 +23,8 @@ from html.parser import HTMLParser
 
 import httpx
 from dotenv import load_dotenv
+
+from backend.http_retry import request_with_retry
 
 load_dotenv()
 
@@ -122,43 +123,21 @@ class WebClient:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    def _backoff(self, attempt: int) -> float:
-        """Exponential backoff for ``attempt`` (0-based), capped at ``retry_max_delay``."""
-        return min(self.retry_base_delay * (2 ** attempt), self.retry_max_delay)
-
     async def _get_with_retry(self, url: str, *, params: dict[str, str] | None = None) -> httpx.Response:
         """GET ``url``, retrying transient failures (transport errors, 5xx) with capped backoff.
 
         A final 4xx/5xx is raised via ``raise_for_status``; the caller decides how to surface it.
         """
-        last_exc: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                resp = await self._client.get(url, params=params)
-            except httpx.TransportError as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    logger.warning(
-                        "web transport error on %s (attempt %d/%d): %s; retrying",
-                        url, attempt + 1, self.max_retries + 1, exc,
-                    )
-                    await asyncio.sleep(self._backoff(attempt))
-                    continue
-                break
-            if resp.status_code >= 500 and attempt < self.max_retries:
-                last_exc = httpx.HTTPStatusError(
-                    f"{resp.status_code} from {url}", request=resp.request, response=resp
-                )
-                logger.warning(
-                    "web %d on %s (attempt %d/%d); retrying",
-                    resp.status_code, url, attempt + 1, self.max_retries + 1,
-                )
-                await asyncio.sleep(self._backoff(attempt))
-                continue
-            resp.raise_for_status()
-            return resp
-        assert last_exc is not None  # the loop ran at least once
-        raise last_exc
+        return await request_with_retry(
+            lambda: self._client.get(url, params=params),
+            max_retries=self.max_retries,
+            base_delay=self.retry_base_delay,
+            max_delay=self.retry_max_delay,
+            logger=logger,
+            label="web",
+            target=url,
+            log_status_retries=True,
+        )
 
     async def search(
         self,

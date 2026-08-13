@@ -12,8 +12,6 @@ export interface Conversation {
   /** Per-conversation swarm bounds (swarm mode); null/undefined ⇒ use the config default. */
   swarm_max_parallel?: number | null;
   swarm_max_depth?: number | null;
-  /** Marketplace skills enabled for this conversation (by skill name). */
-  enabled_skills?: string[];
   /** Owning project id (null/undefined ⇒ ungrouped — shown in the "Ungrouped" sidebar section). */
   project_id?: string | null;
   /** Lifecycle flags: pinned floats it to the top of its group; archived hides it from the list. */
@@ -96,6 +94,13 @@ export interface StoredMessage {
   created_at?: string;
   /** Files uploaded with this message (user turns), as persisted (no `data`, has `document_id`). */
   attachments?: Attachment[];
+  /** The turn's persisted stream trace (assistant rows only) — present when the backend captured
+   *  it (see backend TurnTrace); legacy rows have neither key. */
+  turn_id?: string;
+  /** The turn's raw stream frames, replayed through foldevents' `applyEvent` on load so a
+   *  reloaded conversation renders identically to the live stream (thinking, tool chips, swarm
+   *  lanes, document cards) instead of a plain text bubble. */
+  trace?: StreamEvent[];
 }
 
 export interface ToolEvent {
@@ -324,6 +329,14 @@ export interface ProjectKb {
 
 // --- Local model manager (llama.cpp + HuggingFace) -----------------------------------------
 
+/** Heuristic model-capability flags (name + HF tags) for the LM-Studio-style capability icons. */
+export interface ModelCapabilities {
+  vision?: boolean;
+  reasoning?: boolean;
+  audio?: boolean;
+  tools?: boolean;
+}
+
 /** A downloaded GGUF model in the local library (GET /api/models). */
 export interface LocalModel {
   filename: string;
@@ -335,6 +348,7 @@ export interface LocalModel {
   downloaded_at?: string;
   /** The picker/model label, `local/<filename-stem>`. */
   label: string;
+  capabilities?: ModelCapabilities;
 }
 
 /** One HuggingFace GGUF repo from a search (GET /api/models/search). */
@@ -344,6 +358,7 @@ export interface HfModel {
   likes: number;
   last_modified: string;
   gated: boolean;
+  capabilities?: ModelCapabilities;
 }
 
 /** How a model/quant fits the configured hardware. */
