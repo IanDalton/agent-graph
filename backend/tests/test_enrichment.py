@@ -288,6 +288,35 @@ def test_run_subagent_falls_back_to_conversation_model_when_spec_model_unresolva
     assert "bogus-provider:x" in outcome.output
 
 
+def test_run_subagent_falls_back_when_spec_model_resolves_but_agent_construction_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A syntactically valid hosted "provider:model" label sails through resolve_model unchanged
+    # (that's its real passthrough behavior for anything containing ":") but only blows up once
+    # pydantic_ai's Agent() tries to build a model for the unknown provider — this exercises THAT
+    # construction-time failure, not a resolve_model raise. fake_resolve here mirrors the real
+    # resolve_model's passthrough for a non-empty label so the raise is genuine (from the real
+    # Agent() constructor), while the empty/conversation-model call still avoids the network.
+    fallback_model = TestModel(call_tools=[], custom_output_text="done on fallback")
+
+    def fake_resolve(label: str | None) -> Any:
+        return label if label else fallback_model
+
+    monkeypatch.setattr(subagent_mod, "resolve_model", fake_resolve)
+    outcome = asyncio.run(
+        run_subagent(
+            _rt_deps(_RuntimeFakeDb()),
+            instructions="You are a test agent.",
+            tool_groups=[],
+            prompt="go",
+            spec_model="bogus-provider:some-model",
+        )
+    )
+    assert outcome.error is None
+    assert "done on fallback" in outcome.output
+    assert "bogus-provider:some-model" in outcome.output
+
+
 def test_run_subagent_uses_resolved_spec_model_without_note_when_it_resolves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

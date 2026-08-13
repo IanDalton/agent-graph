@@ -350,36 +350,67 @@ class SubagentOutcome:
     error: str | None = None
 
 
-def _resolve_dispatch_model(
-    deps: GraphDependencies, model: Model | str | None, spec_model: str
-) -> tuple[Model | str, str]:
-    """Resolve the model a dispatch runs on, tolerating an unresolvable per-agent override.
+def _build_dispatch_agent(
+    deps: GraphDependencies,
+    model: Model | str | None,
+    spec_model: str,
+    *,
+    instructions: str,
+    capabilities: list[Capability],
+) -> tuple[Agent[GraphDependencies, str], str]:
+    """Build the dispatch's ``Agent``, tolerating an unresolvable per-agent model override.
 
     ``model`` is the test seam (a literal ``Model``/string) and wins outright when given —
     ``resolve_model`` is not even consulted. Otherwise a non-empty ``spec_model`` (the AgentSpec's
     per-agent override label) is tried first via the same :func:`resolve_model` helper
-    ``main.build_agent`` uses for ``deps.model``. Dispatch NEVER fails on a bad label: resolving (or
-    later constructing an ``Agent`` on) an unknown/removed model raises, which is caught here and
-    falls back to the conversation's model (``deps.model``) plus a note line for the caller to
-    prefix onto the report, so the operator sees why the override didn't apply.
+    ``main.build_agent`` uses for ``deps.model``.
+
+    Dispatch NEVER fails on a bad label. A label can go bad two ways: :func:`resolve_model` itself
+    can raise, OR — for a syntactically plausible hosted ``provider:model`` string it passes straight
+    through unresolved — constructing the ``Agent`` on it can raise instead (pydantic_ai's model
+    inference rejects an unknown provider only at ``Agent()`` construction, not inside
+    ``resolve_model``). Both are caught here as one attempt; either failure falls back to building the
+    ``Agent`` on the conversation's model (``deps.model``) plus a note line for the caller to prefix
+    onto the report, so the operator sees why the override didn't apply.
     """
-    if model is not None:
-        return model, ""
-    label = (spec_model or "").strip()
-    if not label:
-        return resolve_model(deps.model), ""
-    try:
-        return resolve_model(label), ""
-    except Exception as exc:  # noqa: BLE001 — dispatch must never fail on an unresolvable model.
-        logger.warning(
-            "spec model %r unresolvable; falling back to the conversation model: %s",
-            label, exc, exc_info=True,
-        )
-        note = (
-            f"[Note: this agent's configured model ({label!r}) is unavailable; ran on the "
-            "conversation model instead.]\n\n"
-        )
-        return resolve_model(deps.model), note
+    if model is None:
+        label = (spec_model or "").strip()
+        if label:
+            try:
+                resolved = resolve_model(label)
+                agent: Agent[GraphDependencies, str] = Agent(
+                    resolved,
+                    deps_type=GraphDependencies,
+                    instructions=instructions,
+                    capabilities=capabilities,
+                )
+                return agent, ""
+            except Exception as exc:  # noqa: BLE001 — dispatch must never fail on a bad model label.
+                logger.warning(
+                    "spec model %r unresolvable; falling back to the conversation model: %s",
+                    label, exc, exc_info=True,
+                )
+                note = (
+                    f"[Note: this agent's configured model ({label!r}) is unavailable; ran on the "
+                    "conversation model instead.]\n\n"
+                )
+                fallback: Agent[GraphDependencies, str] = Agent(
+                    resolve_model(deps.model),
+                    deps_type=GraphDependencies,
+                    instructions=instructions,
+                    capabilities=capabilities,
+                )
+                return fallback, note
+        model = resolve_model(deps.model)
+    return (
+        Agent(
+            model,
+            deps_type=GraphDependencies,
+            instructions=instructions,
+            capabilities=capabilities,
+        ),
+        "",
+    )
 
 
 async def run_subagent(
@@ -403,7 +434,7 @@ async def run_subagent(
     The sub-agent shares the parent's dependencies (fresh run-scoped dicts, no ontology state
     leaks) and runs on the conversation's model (``deps.model``) unless ``model`` overrides it
     (the test seam) or ``spec_model`` (the AgentSpec's per-agent override label) resolves to one —
-    see :func:`_resolve_dispatch_model`: an unresolvable ``spec_model`` never fails the dispatch, it
+    see :func:`_build_dispatch_agent`: an unresolvable ``spec_model`` never fails the dispatch, it
     falls back to the conversation model and prefixes a note onto the returned output. Documents it
     creates are collected onto the outcome so the caller can reference them instead of recreating
     them. ``visibility`` (``"user_facing"``/``"internal"``) rides onto the streamed ``agent_start``
@@ -443,10 +474,10 @@ async def run_subagent(
         if _can_delegate(deps.agency_depth, recipients, _effective_max_depth(deps))
         else []
     )
-    resolved_model, model_note = _resolve_dispatch_model(deps, model, spec_model)
-    agent: Agent[GraphDependencies, str] = Agent(
-        resolved_model,
-        deps_type=GraphDependencies,
+    agent, model_note = _build_dispatch_agent(
+        deps,
+        model,
+        spec_model,
         instructions=instructions,
         capabilities=[
             *capabilities_for(tool_groups),
