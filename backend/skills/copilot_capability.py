@@ -36,6 +36,8 @@ from pydantic import BaseModel
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.capabilities import Capability, Thinking
 
+from backend.schemas.swarm_schemas import VISIBILITIES
+
 # kebab-case, 2-40 chars: 'market-researcher', 'pdf-author'. Mirrors swarm_schemas._AGENT_NAME_RE.
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,39}$")
 
@@ -87,6 +89,9 @@ class AgentChanges(BaseModel):
     tools: list[str] | None = None
     skills: list[str] | None = None
     recipients: list[str] | None = None
+    examples: str | None = None
+    output_visibility: str | None = None
+    model: str | None = None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -120,6 +125,13 @@ def _check_skills(deps: CopilotDeps, skills: list[str]) -> None:
         )
 
 
+def _check_visibility(value: str) -> None:
+    if value not in VISIBILITIES:
+        raise ModelRetry(
+            f"output_visibility must be one of {sorted(VISIBILITIES)}, got {value!r}."
+        )
+
+
 def _check_recipients(deps: CopilotDeps, recipients: list[str]) -> None:
     known = {a["name"] for a in deps.agents} | set(deps.proposed_names)
     unknown = [r for r in recipients if r not in known]
@@ -140,6 +152,9 @@ def validate_create(
     skills: list[str],
     recipients: list[str],
     change_description: str,
+    examples: str = "",
+    output_visibility: str = "user_facing",
+    model: str = "",
 ) -> dict:
     """Validate a proposed new agent and return its `create` proposal payload."""
     if not NAME_RE.match(name):
@@ -156,6 +171,7 @@ def validate_create(
     _check_tools(deps, tools)
     _check_skills(deps, skills)
     _check_recipients(deps, recipients)
+    _check_visibility(output_visibility)
     deps.proposed_names.add(name)
     return {
         "kind": "create",
@@ -165,6 +181,9 @@ def validate_create(
         "tools": list(tools),
         "skills": list(skills),
         "recipients": list(recipients),
+        "examples": examples,
+        "output_visibility": output_visibility,
+        "model": model,
         "change_description": change_description,
     }
 
@@ -182,9 +201,19 @@ def validate_update(
         raise ModelRetry(f"No agent named or with id {name!r}. Check the roster and try again.")
     if not changes:
         raise ModelRetry(
-            "No changes given: set at least one of role/instructions/tools/skills/recipients."
+            "No changes given: set at least one of role/instructions/tools/skills/recipients/"
+            "examples/output_visibility/model."
         )
-    allowed = {"role", "instructions", "tools", "skills", "recipients"}
+    allowed = {
+        "role",
+        "instructions",
+        "tools",
+        "skills",
+        "recipients",
+        "examples",
+        "output_visibility",
+        "model",
+    }
     unknown_keys = [k for k in changes if k not in allowed]
     if unknown_keys:
         raise ModelRetry(f"Unknown change field(s) {unknown_keys}; choose from {sorted(allowed)}.")
@@ -194,6 +223,8 @@ def validate_update(
         _check_skills(deps, changes["skills"])
     if "recipients" in changes:
         _check_recipients(deps, changes["recipients"])
+    if "output_visibility" in changes:
+        _check_visibility(changes["output_visibility"])
     return {
         "kind": "update",
         "agent_id": target["agent_id"],
@@ -255,6 +286,9 @@ def _system_prompt(agents: list[dict], tool_groups: dict[str, str], skills: list
                 "tools": a.get("tools") or [],
                 "skills": a.get("skills") or [],
                 "recipients": a.get("recipients") or [],
+                "examples": a.get("examples") or "",
+                "output_visibility": a.get("output_visibility") or "user_facing",
+                "model": a.get("model") or "",
             }
             for a in agents
         ],
@@ -290,13 +324,19 @@ async def propose_create_agent(
     skills: list[str],
     recipients: list[str],
     change_description: str,
+    examples: str = "",
+    output_visibility: str = "user_facing",
+    model: str = "",
 ) -> dict:
     """Propose a new specialist agent for the roster. Does NOT create it — returns a proposal.
 
     `name` must be unique kebab-case (not already in the roster or proposed earlier this run).
     `tools` must each be a known tool group, `skills` a name from the user's skill library, and
-    `recipients` an existing agent name or one proposed earlier this run. `change_description` is a
-    short human-readable summary of why (shown on the apply card).
+    `recipients` an existing agent name or one proposed earlier this run. `examples` is optional
+    few-shot text appended to the agent's prompt. `output_visibility` is 'user_facing' (default) or
+    'internal' (collapses this agent's report in reading mode). `model` is an optional per-agent
+    model override label ('' inherits the conversation model). `change_description` is a short
+    human-readable summary of why (shown on the apply card).
     """
     return validate_create(
         ctx.deps,
@@ -307,6 +347,9 @@ async def propose_create_agent(
         skills=skills,
         recipients=recipients,
         change_description=change_description,
+        examples=examples,
+        output_visibility=output_visibility,
+        model=model,
     )
 
 

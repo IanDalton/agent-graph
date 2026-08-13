@@ -1432,6 +1432,9 @@ async def create_agent_spec(
     tools: list[str],
     recipients: list[str] | None = None,
     skills: list[str] | None = None,
+    examples: str = "",
+    output_visibility: str = "user_facing",
+    model: str = "",
 ) -> str:
     """Create a swarm sub-agent definition, linked to the User. Returns the agent_id.
 
@@ -1440,6 +1443,10 @@ async def create_agent_spec(
     via ``recipients`` — the agency communication chart — and the marketplace ``skills`` it is
     granted) and re-dispatches it across turns and conversations. Name uniqueness per user is
     enforced by the capability layer (it checks :func:`get_agent_spec` first), not by the database.
+
+    ``examples``/``output_visibility``/``model`` are the orchestration-enrichment fields: free-text
+    few-shot examples appended to the prompt, the reading-mode visibility (``"user_facing"`` or
+    ``"internal"`` — validated by the callers, not here), and an optional per-agent model override.
     """
     agent_id = _new_id()
     now = _now()
@@ -1450,7 +1457,8 @@ async def create_agent_spec(
     await db.command(
         "CREATE VERTEX AgentSpec SET agent_id = :aid, user_id = :uid, name = :name, "
         "role = :role, instructions = :instructions, tools = :tools, recipients = :recipients, "
-        "skills = :skills, created_at = :ts, updated_at = :ts",
+        "skills = :skills, examples = :examples, output_visibility = :output_visibility, "
+        "model = :model, created_at = :ts, updated_at = :ts",
         {
             "aid": agent_id,
             "uid": user_id,
@@ -1460,6 +1468,9 @@ async def create_agent_spec(
             "tools": tools,
             "recipients": list(recipients or []),
             "skills": list(skills or []),
+            "examples": examples or "",
+            "output_visibility": output_visibility or "user_facing",
+            "model": model or "",
             "ts": now,
         },
     )
@@ -1473,23 +1484,31 @@ async def create_agent_spec(
 
 
 def _normalize_agent_spec(row: dict[str, Any]) -> dict[str, Any]:
-    """Coerce an AgentSpec row's list fields to real lists.
+    """Coerce an AgentSpec row's optional fields to their tolerant defaults.
 
     ArcadeDB returns ``null`` for a property that was never assigned (e.g. specs seeded before the
     ``skills`` column existed), so a raw row can carry ``skills=None``. Every consumer — the web
     roster UI and the swarm runtime that dispatches the spec — expects lists, so a stray null must
     never leak out: ``None`` becomes ``[]`` here, the single read boundary.
+
+    Same additive-tolerant-default contract for the orchestration-enrichment fields: a legacy row
+    predating ``examples``/``output_visibility``/``model`` (or one where they were never set) reads
+    back as ``examples=""``, ``output_visibility="user_facing"``, ``model=""`` — never ``None``.
     """
     for field in ("tools", "recipients", "skills"):
         if row.get(field) is None:
             row[field] = []
+    row["examples"] = row.get("examples") or ""
+    row["output_visibility"] = row.get("output_visibility") or "user_facing"
+    row["model"] = row.get("model") or ""
     return row
 
 
 async def get_agent_spec(db: ArcadeClient, user_id: str, ref: str) -> dict[str, Any] | None:
     """Return one sub-agent spec by its agent_id OR its name, or None. User-scoped."""
     rows = await db.query(
-        "SELECT agent_id, name, role, instructions, tools, recipients, skills, created_at, updated_at "
+        "SELECT agent_id, name, role, instructions, tools, recipients, skills, examples, "
+        "output_visibility, model, created_at, updated_at "
         "FROM AgentSpec WHERE user_id = :uid AND (agent_id = :ref OR name = :ref)",
         {"uid": user_id, "ref": ref},
     )
@@ -1499,7 +1518,8 @@ async def get_agent_spec(db: ArcadeClient, user_id: str, ref: str) -> dict[str, 
 async def list_agent_specs(db: ArcadeClient, user_id: str, limit: int = 50) -> list[dict[str, Any]]:
     """Return this user's swarm roster (full specs, instructions included), oldest first."""
     rows = await db.query(
-        "SELECT agent_id, name, role, instructions, tools, recipients, skills, created_at, updated_at "
+        "SELECT agent_id, name, role, instructions, tools, recipients, skills, examples, "
+        "output_visibility, model, created_at, updated_at "
         "FROM AgentSpec WHERE user_id = :uid ORDER BY created_at ASC LIMIT :limit",
         {"uid": user_id, "limit": limit},
     )
@@ -1515,12 +1535,17 @@ async def update_agent_spec(
     tools: list[str] | None = None,
     recipients: list[str] | None = None,
     skills: list[str] | None = None,
+    examples: str | None = None,
+    output_visibility: str | None = None,
+    model: str | None = None,
 ) -> int:
     """Revise a sub-agent spec in place. Returns the number updated (0 if not this user's).
 
     Pass only the fields to change; ``name`` is immutable (it is how the orchestrator and the
     stored reports refer to the agent). ``recipients`` rewires this agent's outgoing edges in the
     communication chart; ``skills`` replaces the marketplace skills it is granted.
+    ``examples``/``output_visibility``/``model`` are the orchestration-enrichment fields (see
+    :func:`create_agent_spec`); validation of ``output_visibility`` is the caller's job.
     """
     set_clause, params = _set_clause(
         {
@@ -1530,6 +1555,9 @@ async def update_agent_spec(
             "tools": ("tools", tools),
             "recipients": ("recipients", None if recipients is None else list(recipients)),
             "skills": ("skills", None if skills is None else list(skills)),
+            "examples": ("examples", examples),
+            "output_visibility": ("output_visibility", output_visibility),
+            "model": ("model", model),
         }
     )
     params.update({"aid": agent_id, "uid": user_id})

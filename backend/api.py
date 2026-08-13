@@ -48,6 +48,7 @@ from backend.schemas.swarm_schemas import (
     _valid_recipients,
     _valid_skills,
     _valid_tools,
+    _valid_visibility,
 )
 from backend.skills.subagent import (
     SWARM_MAX_DEPTH,
@@ -926,6 +927,9 @@ class EditAgent(BaseModel):
     tools: list[str] | None = None
     skills: list[str] | None = None
     recipients: list[str] | None = None
+    examples: str | None = None
+    output_visibility: str | None = None
+    model: str | None = None
 
     @field_validator("tools")
     @classmethod
@@ -941,6 +945,11 @@ class EditAgent(BaseModel):
     @classmethod
     def _check_recipients(cls, v: list[str] | None) -> list[str] | None:
         return _valid_recipients(v) if v is not None else None
+
+    @field_validator("output_visibility")
+    @classmethod
+    def _check_visibility(cls, v: str | None) -> str | None:
+        return _valid_visibility(v) if v is not None else None
 
 
 @app.get("/api/agents")
@@ -970,6 +979,9 @@ async def create_agent(body: NewAgent) -> dict[str, Any]:
             tools=body.tools,
             recipients=body.recipients,
             skills=body.skills,
+            examples=body.examples,
+            output_visibility=body.output_visibility,
+            model=body.model,
         )
         row = await repo.get_agent_spec(db, body.user_id, agent_id)
     return row or {"agent_id": agent_id, "name": body.name}
@@ -989,6 +1001,9 @@ async def update_agent(agent_id: str, body: EditAgent) -> dict[str, Any]:
             tools=body.tools if "tools" in fields else None,
             recipients=body.recipients if "recipients" in fields else None,
             skills=body.skills if "skills" in fields else None,
+            examples=body.examples if "examples" in fields else None,
+            output_visibility=body.output_visibility if "output_visibility" in fields else None,
+            model=body.model if "model" in fields else None,
         )
         if not updated:
             raise HTTPException(status_code=404, detail="agent not found")
