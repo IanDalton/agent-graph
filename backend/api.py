@@ -36,6 +36,7 @@ from backend.skills.copilot_capability import COPILOT_REQUEST_LIMIT, CopilotDeps
 from backend.streaming import flush_splitter, map_stream_event
 from backend.models import capabilities as model_capabilities
 from backend.models import downloads as model_downloads
+from backend.models import gguf as model_gguf
 from backend.models import hardware as hw_models
 from backend.models import huggingface as hf_models
 from backend.models import library as model_library
@@ -1320,6 +1321,20 @@ def _alias_for(filename: str) -> str:
     return model_library.gguf_stem(filename)
 
 
+def _local_gguf_config(filename: str) -> dict[str, Any] | None:
+    """Architecture facts read from a *downloaded* GGUF's own header; ``None`` if it isn't on disk.
+
+    Preferred over the repo's ``config.json``: it describes the exact file llama-server will load,
+    and GGUF-only repos ship no ``config.json`` at all — without it the recommender falls back to a
+    parameter-count bracket whose guessed max context caps the UI's slider. Tolerant by contract
+    (see :mod:`backend.models.gguf`), so an absent/corrupt file just means "no better information".
+    """
+    name = os.path.basename(filename or "")  # never let a filename escape the models dir
+    if not name:
+        return None
+    return model_gguf.read_config(model_library.models_dir() / name)
+
+
 def _checked_filename(filename: str) -> str:
     """Reject a model filename containing path separators or ``..`` (path-traversal guard)."""
     if "/" in filename or "\\" in filename or ".." in filename:
@@ -1440,6 +1455,8 @@ async def recommend_model(body: RecommendRequest) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         profile = hw_models.default_profile()
     config = body.config
+    if config is None:
+        config = _local_gguf_config(body.filename)
     if config is None and body.repo_id:
         config = await hf_models.fetch_config(body.repo_id)
     rec = model_recommend.recommend(
@@ -1603,9 +1620,9 @@ async def load_llamacpp_model(body: LoadModelRequest) -> dict[str, Any]:
         profile = await _load_hardware()
     except Exception:  # noqa: BLE001
         profile = hw_models.default_profile()
-    config = None
+    config = _local_gguf_config(filename)
     repo_id = entry.get("repo_id") or ""
-    if repo_id:
+    if config is None and repo_id:
         try:
             config = await hf_models.fetch_config(repo_id)
         except Exception:  # noqa: BLE001 — config is optional; the recommender falls back to heuristics.

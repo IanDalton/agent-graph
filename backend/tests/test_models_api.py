@@ -177,6 +177,65 @@ def test_recommend_includes_vram_breakdown(client) -> None:
         assert abs(total - rec["est_vram_mb"]) <= 1
 
 
+def _write_model_gguf(path: Path, *, context_length: int) -> Path:
+    """A downloaded GGUF whose header states its real architecture facts."""
+    from backend.tests.test_gguf import _kv_string, _kv_u32, write_gguf
+
+    return write_gguf(
+        path,
+        [
+            _kv_string("general.architecture", "muse-glimmer"),
+            _kv_u32("muse-glimmer.context_length", context_length),
+            _kv_u32("muse-glimmer.block_count", 64),
+            _kv_u32("muse-glimmer.embedding_length", 5120),
+            _kv_u32("muse-glimmer.attention.head_count", 40),
+            _kv_u32("muse-glimmer.attention.head_count_kv", 8),
+        ],
+    )
+
+
+def test_recommend_reads_ceiling_from_a_downloaded_gguf(client, tmp_path) -> None:
+    # A GGUF-only repo has no config.json, but the file itself states its max context — the slider
+    # bound must come from the file, not the parameter-count bracket's guessed 32768.
+    _write_model_gguf(tmp_path / "muse.gguf", context_length=131072)
+    body = {"size_bytes": int(4.9e9), "quant": "Q4_K_M", "filename": "muse.gguf"}
+    rec = client.post("/api/models/recommend", json=body).json()["recommendation"]
+    assert rec["model_max_ctx"] == 131072
+    assert rec["confidence"] == "high"
+
+
+def test_recommend_falls_back_when_the_file_is_not_downloaded(client) -> None:
+    # Discover-tab quants aren't on disk; the size-class heuristic must still answer.
+    body = {"size_bytes": int(4.9e9), "quant": "Q4_K_M", "filename": "not-downloaded.gguf"}
+    rec = client.post("/api/models/recommend", json=body).json()["recommendation"]
+    assert rec["model_max_ctx"] == 32768
+    assert rec["confidence"] == "low"
+
+
+def test_recommend_prefers_an_explicit_config_over_the_gguf_header(client, tmp_path) -> None:
+    # A caller-supplied config (or a fetched config.json) stays authoritative.
+    _write_model_gguf(tmp_path / "muse.gguf", context_length=131072)
+    body = {
+        "size_bytes": int(4.9e9),
+        "quant": "Q4_K_M",
+        "filename": "muse.gguf",
+        "config": {"max_position_embeddings": 8192, "num_hidden_layers": 32},
+    }
+    rec = client.post("/api/models/recommend", json=body).json()["recommendation"]
+    assert rec["model_max_ctx"] == 8192
+
+
+def test_load_reads_ceiling_from_the_downloaded_gguf(client, tmp_path, monkeypatch) -> None:
+    _write_model_gguf(tmp_path / "m.gguf", context_length=131072)
+
+    async def boom(*_a, **_k):  # docker unavailable → tolerant failure, recommendation still returned
+        raise FileNotFoundError()
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", boom)
+    body = client.post("/api/llamacpp/load", json={"filename": "m.gguf"}).json()
+    assert body["recommendation"]["model_max_ctx"] == 131072
+
+
 def test_detect_tolerant_when_no_gpu(client, monkeypatch) -> None:
     # No local nvidia-smi AND no docker → a valid (empty-GPU) profile, never a 500.
     async def boom(*_a, **_k):

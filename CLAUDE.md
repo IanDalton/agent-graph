@@ -447,7 +447,16 @@ Data flows through one repository layer so tools and hooks never duplicate SQL. 
 - **`backend/models/`** — the **Model Manager** services (system-level, NOT per-user; filesystem, no
   ArcadeDB): `huggingface.py` (a `marketplace.py`-style httpx client to search GGUF models, list a
   repo's quant files+sizes, read `config.json`, and **stream-download** a `.gguf` with progress —
-  tolerant module helpers + a `HuggingFaceClient`); `hardware.py` (the editable `HardwareProfile` —
+  tolerant module helpers + a `HuggingFaceClient`); **`gguf.py`** (stdlib-only reader for a
+  downloaded GGUF's own header: `read_metadata` parses the KV block — skipping the big tokenizer
+  arrays — and `read_config` maps the arch facts into `config.json` shape
+  (`max_position_embeddings`/`num_hidden_layers`/`num_key_value_heads`/`head_dim`/…) so
+  `recommend()` consumes them through its existing `config=` path. `api._local_gguf_config` prefers
+  it over the repo's `config.json` for any *downloaded* model, since it describes the exact file
+  llama-server will load and GGUF-only repos (`…-GGUF`) ship no `config.json` at all — without it the
+  recommender guessed layer/KV-head counts from the parameter count in the filename and capped the
+  UI's context slider at a bracket-default 32768. Tolerant: a missing/truncated/corrupt file yields
+  `{}`/`None` and the heuristics stand); `hardware.py` (the editable `HardwareProfile` —
   the **source of truth** for recommendations — + best-effort `nvidia-smi`/`/proc/meminfo` detection,
   stdlib only; also a small `KNOWN_GPUS` catalog — served via `/api/config` — so a typed GPU name
   auto-fills VRAM client-side); `recommend.py` (pure VRAM/GQA-KV-cache math → a `fit` classification
